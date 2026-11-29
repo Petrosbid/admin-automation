@@ -60,6 +60,7 @@ RELOADABLE_MODULES_ORDER = [
     "services.scraper_service",
     "services.downloader_service",
     "services.automation_service",
+    "services.subtitle_review",
     "services.monitor_subtitles",
     "services.monitor_service",
     "services.nyaa_release",

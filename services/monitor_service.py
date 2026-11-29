@@ -9,8 +9,10 @@ import os
 import re
 import time
 import webbrowser
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import urljoin, urlparse, urlunparse, parse_qsl, urlencode
+import aiohttp
 from bs4 import BeautifulSoup, FeatureNotFound
 import cloudscraper
 from aiogram import Bot
@@ -43,7 +45,7 @@ def _add_cache_buster(url: str) -> str:
 class SiteMonitorService:
     DEFAULT_SITES = {
         "pahe": {"title": "Pahe", "url": "https://pahe.ink/", "enabled": True},
-        "psa": {"title": "PSA", "url": "https://psa.wf/", "enabled": True},
+        "psa": {"title": "PSA", "url": "https://psarips.is/feed/", "enabled": True},
         "yts": {"title": "YTS", "url": "https://yts.gg/home", "enabled": True},
         "digimovie": {"title": "Digimoviez", "url": "https://digimoviez53.top/", "enabled": True},
         "avamovie": {"title": "AvaMovie", "url": "https://avasaraw.top/", "enabled": True},
@@ -84,12 +86,24 @@ class SiteMonitorService:
                 url = def_info["url"]
                 enabled = def_info["enabled"]
 
+            if key == "psa":
+                url = cls._psa_feed_url(url)
+
             sites_Status[key] = {
                 "title": def_info["title"],
                 "url": url,
                 "enabled": enabled,
             }
         return sites_Status
+
+    @classmethod
+    def _psa_feed_url(cls, url: str) -> str:
+        parsed = urlparse(url)
+        if parsed.path in ("", "/") and not parsed.query:
+            if parsed.hostname in {"psa.wf", "www.psa.wf"}:
+                return cls.DEFAULT_SITES["psa"]["url"]
+            return parsed._replace(path="/feed/", fragment="").geturl()
+        return url
 
     @classmethod
     def get_site_url(cls, site_key: str) -> str:
@@ -158,6 +172,8 @@ class SiteMonitorService:
         clean_url = new_url.strip()
         if not clean_url.startswith(("http://", "https://")):
             clean_url = "https://" + clean_url
+        if site_key == "psa":
+            clean_url = cls._psa_feed_url(clean_url)
 
         all_cfg = cls.get_all_sites_config()
         if site_key in all_cfg:
@@ -339,9 +355,13 @@ class SiteMonitorService:
                 return False
 
     async def open_captcha_tabs_for_admin(self) -> str:
-        """Open all enabled monitor sites in visible Playwright Chromium tabs."""
+        """Open enabled HTML monitor sites in visible Playwright Chromium tabs."""
         sites_cfg = self.get_all_sites_config()
-        active_sites = {key: value for key, value in sites_cfg.items() if value["enabled"]}
+        active_sites = {
+            key: value for key, value in sites_cfg.items() if key != "psa" and value["enabled"]
+        }
+        if not active_sites:
+            return "هیچ سایت فعالی برای باز کردن در مرورگر وجود ندارد."
 
         ok = await self.ensure_real_browser_open()
         if not ok or self._browser_context is None:
@@ -714,40 +734,67 @@ class SiteMonitorService:
         return posts
 
     @staticmethod
-    def _parse_psa_html(html: str, base_url: str) -> list[dict]:
-        soup = _make_soup(html)
-        posts = []
-        articles = soup.select("div.featured article.post, div#grid-wrapper article.post")
+    def _psa_post_path(url: str) -> str:
+        parsed = urlparse(url)
+        path = parsed.path.rstrip("/") or "/"
+        return f"{path}?{parsed.query}" if parsed.query else path
 
-        for art in articles[:12]:
-            title_el = art.select_one("h2.post-title a")
-            if not title_el:
+    @classmethod
+    def _parse_psa_feed(cls, body: bytes, feed_url: str) -> list[dict]:
+        root = ET.fromstring(body)
+        channel = root.find("channel")
+        if root.tag != "rss" or channel is None:
+            raise ValueError("پاسخ PSA یک فید RSS معتبر نیست.")
+
+        posts = {}
+        for item in channel.findall("item"):
+            title = html.unescape(item.findtext("title", "")).strip()
+            link = item.findtext("link", "").strip()
+            if not title or not link:
                 continue
-            post_title = title_el.get_text(strip=True)
-            post_url = urljoin(base_url, title_el.get("href", "").strip()).split("?")[0]
+            url = urlparse(urljoin(feed_url, link))
+            if url.scheme not in {"http", "https"} or not url.hostname:
+                continue
+            post_url = url._replace(fragment="").geturl()
 
-            caption_el = art.select_one("p.caption")
-            update_text = caption_el.get_text(strip=True) if caption_el else ""
-            cats = [a.get_text(strip=True) for a in art.select("p.post-category a")]
-            time_el = art.select_one("p.post-date time")
-            post_date = time_el.get("datetime") or (time_el.get_text(strip=True) if time_el else "")
-            img_el = art.select_one("div.post-thumbnail img")
-            poster = urljoin(base_url, img_el.get("src", "").strip()) if img_el else ""
-            excerpt_el = art.select_one("div.entry.excerpt p")
-            excerpt = excerpt_el.get_text(" ", strip=True) if excerpt_el else ""
-
-            unique_id = f"{post_url}|{post_title}|{update_text}"
-            posts.append({
-                "id": unique_id,
+            date = (
+                item.findtext("{http://purl.org/dc/terms/}modified")
+                or item.findtext("pubDate", "")
+            ).strip()
+            categories = [html.unescape(cat.text or "").strip() for cat in item.findall("category")]
+            description = _make_soup(item.findtext("description", ""))
+            image = description.find("img", src=True)
+            image_src = image["src"].strip() if image else ""
+            post_id = f"rss|{cls._psa_post_path(post_url)}|{date}"
+            posts.setdefault(post_id, {
+                "id": post_id,
                 "site": "PSA",
-                "title": post_title,
+                "site_key": "psa",
+                "title": title,
                 "url": post_url,
-                "details": f"{update_text} ({post_date})".strip(),
-                "categories": " / ".join(cats),
-                "poster": poster,
-                "summary": excerpt[:250]
+                "details": date,
+                "categories": " / ".join(filter(None, categories)),
+                "poster": urljoin(post_url, image_src) if image_src else "",
+                "summary": description.get_text(" ", strip=True)[:250],
             })
-        return posts
+        return list(posts.values())
+
+    async def _fetch_psa_posts(self) -> list[dict]:
+        timeout = aiohttp.ClientTimeout(total=25, connect=10)
+        headers = {
+            "Accept": "application/rss+xml, application/xml, text/xml",
+            # PSA returns HTTP 503 for aiohttp's default User-Agent.
+            "User-Agent": "MediaBot/1.0 (RSS feed monitor)",
+        }
+        connector = None
+        if cfg.get("monitor", "browser_use_proxy", False):
+            connector = ProxyManager.get_aiohttp_connector()
+        async with aiohttp.ClientSession(
+            timeout=timeout, headers=headers, connector=connector, trust_env=connector is None
+        ) as session:
+            async with session.get(self.get_site_url("psa")) as response:
+                response.raise_for_status()
+                return self._parse_psa_feed(await response.read(), str(response.url))
 
     @staticmethod
     def _parse_yts_html(html: str, base_url: str) -> list[dict]:
@@ -939,6 +986,9 @@ class SiteMonitorService:
         return posts
 
     async def fetch_site_posts(self, site_key: str, bot: Bot | None = None) -> list[dict]:
+        if site_key == "psa":
+            return await self._fetch_psa_posts()
+
         base_url = self.get_site_url(site_key)
         try:
             captcha_wait = int(cfg.get("monitor", "captcha_wait_seconds", 300) or 300)
@@ -959,8 +1009,6 @@ class SiteMonitorService:
         )
         if site_key == "pahe":
             posts = self._parse_pahe_html(html, base_url)
-        elif site_key == "psa":
-            posts = self._parse_psa_html(html, base_url)
         elif site_key == "yts":
             posts = self._parse_yts_html(html, base_url)
         elif site_key == "digimovie":
@@ -1065,9 +1113,19 @@ class SiteMonitorService:
                         logging.exception("Could not record monitor check")
                     seen_list = state.get(site_key, [])
                     seen_ids = set(seen_list)
-                    # تطبیق شناسه‌های قدیمی که با کل URL ذخیره شده بودند با شناسه‌های جدید مبتنی بر Path
-                    seen_paths = {sid.split("|")[1] if "|" in sid else sid for sid in seen_ids}
                     is_first_seed = (len(seen_ids) == 0)
+
+                    if site_key == "psa" and seen_ids and not any(sid.startswith("rss|") for sid in seen_ids):
+                        # Match the old HTML post URLs once, including across a domain change.
+                        seen_paths = {self._psa_post_path(sid.partition("|")[0]) for sid in seen_ids}
+                        migrated = [
+                            p["id"] for p in reversed(posts)
+                            if self._psa_post_path(p["url"]) in seen_paths
+                        ]
+                        if migrated:
+                            seen_list.extend(migrated)
+                            seen_ids.update(migrated)
+                            self._save_state(state)
 
                     new_posts = [
                         p for p in reversed(posts)

@@ -494,7 +494,10 @@ class MKVService:
 
     @classmethod
     async def preferred_english_track(cls, video_path: Path, text_only: bool) -> dict | None:
-        tracks = await cls.list_subtitle_tracks(video_path)
+        return cls._select_english_track(await cls.list_subtitle_tracks(video_path), text_only)
+
+    @classmethod
+    def _select_english_track(cls, tracks: list[dict], text_only: bool) -> dict | None:
         return next((
             track for track in tracks if cls._is_english_track(track)
             and (not text_only or cls.subtitle_extension_for_codec(track.get("codec", "")) in (".srt", ".ass", ".ssa"))
@@ -514,7 +517,7 @@ class MKVService:
         ffprobe_bin = cls._get_ffprobe_bin()
         if not ffprobe_bin:
             raise FileNotFoundError(
-                "برای خواندن اطلاعات فایل MP4، ابزار ffprobe.exe پیدا نشد. "
+                "برای خواندن اطلاعات ویدئو، ابزار ffprobe.exe پیدا نشد. "
                 "فایل ffprobe.exe را کنار ffmpeg.exe قرار دهید یا مسیر "
                 "paths.ffprobe_bin را در config.yaml تنظیم کنید."
             )
@@ -641,6 +644,31 @@ class MKVService:
         }
 
     @classmethod
+    async def _inspect_tracks_with_mkvmerge(cls, video_path: Path) -> dict:
+        mkvmerge_bin = cls._get_mkvmerge_bin()
+        proc = await asyncio.create_subprocess_exec(
+            mkvmerge_bin, "-J", str(video_path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await proc.communicate()
+        output = stdout.decode("utf-8", errors="replace")
+        try:
+            info = json.loads(output)
+        except json.JSONDecodeError:
+            info = {}
+        container = info.get("container") or {}
+        if proc.returncode in (0, 1) and container.get("recognized") and container.get("supported"):
+            return info
+
+        diagnostic = "\n".join(info.get("errors", [])) or stderr.decode("utf-8", errors="replace").strip()
+        if not diagnostic:
+            diagnostic = "فرمت فایل ناشناخته یا پشتیبانی‌نشده است." if container else output.strip()
+        raise RuntimeError(
+            f"mkvmerge -J نتوانست فایل را تشخیص دهد: {video_path}\n{diagnostic[-4000:]}"
+        )
+
+    @classmethod
     async def inspect_tracks(cls, video_path: Path) -> dict:
         """
         Inspect media tracks with the parser appropriate for the container:
@@ -675,42 +703,20 @@ class MKVService:
             )
             return info
 
-        mkvmerge_bin = cls._get_mkvmerge_bin()
-        cmd = [mkvmerge_bin, "-J", str(video_path)]
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-        except FileNotFoundError:
-            mkv_error = f"mkvmerge executable not found: {mkvmerge_bin}"
-        else:
-            stdout, stderr = await proc.communicate()
-            if proc.returncode == 0:
-                try:
-                    return json.loads(stdout.decode("utf-8", errors="replace"))
-                except json.JSONDecodeError as exc:
-                    raise RuntimeError(f"خروجی JSON ابزار mkvmerge معتبر نیست: {exc}") from exc
-            mkv_error = stderr.decode("utf-8", errors="replace")[-4000:]
-
-        # Some files are MP4/QuickTime even when their extension is not .mp4,
-        # and some non-Matroska formats are not accepted by mkvmerge at all.
-        ffprobe_bin = cls._get_ffprobe_bin()
-        if ffprobe_bin:
+            return await cls._inspect_tracks_with_mkvmerge(video_path)
+        except (FileNotFoundError, RuntimeError) as mkv_error:
             try:
                 info = await cls._inspect_tracks_with_ffprobe(video_path)
-                logging.info(
-                    "[MEDIA INSPECT] parser=ffprobe-fallback file=%s tracks=%d mkvmerge_error=%s",
-                    video_path,
-                    len(info.get("tracks", [])),
-                    mkv_error[-600:],
-                )
-                return info
-            except Exception:
-                logging.exception("FFprobe fallback also failed for %s", video_path)
-
-        raise RuntimeError(f"mkvmerge -J نتوانست فایل را تشخیص دهد: {mkv_error}")
+            except (OSError, RuntimeError) as probe_error:
+                raise RuntimeError(f"{mkv_error}\n{probe_error}") from probe_error
+            logging.info(
+                "[MEDIA INSPECT] parser=ffprobe-fallback file=%s tracks=%d mkvmerge_error=%s",
+                video_path,
+                len(info.get("tracks", [])),
+                str(mkv_error)[-600:],
+            )
+            return info
 
     @classmethod
     async def read_video_dimensions(cls, video_path: Path) -> tuple[int, int] | None:
@@ -853,7 +859,10 @@ class MKVService:
         if video_path.suffix.casefold() in cls.MP4_EXTENSIONS:
             return await cls._list_mp4_subtitle_tracks_ffprobe(video_path)
 
-        info = await cls.inspect_tracks(video_path)
+        return cls._subtitle_tracks_from_info(await cls.inspect_tracks(video_path))
+
+    @staticmethod
+    def _subtitle_tracks_from_info(info: dict) -> list[dict]:
         subs = []
         for t in info.get("tracks", []):
             if t.get("type") == "subtitles":
@@ -861,6 +870,7 @@ class MKVService:
                 subs.append({
                     "id": t.get("id"),
                     "codec": t.get("codec", "SubRip/SRT"),
+                    "codec_id": props.get("codec_name") or props.get("codec_id", ""),
                     "language": props.get("language", "und"),
                     "language_ietf": props.get("language_ietf", ""),
                     "track_name": props.get("track_name", ""),
@@ -1330,6 +1340,63 @@ class MKVService:
                 temp_file.unlink(missing_ok=True)
 
     @classmethod
+    async def _prepare_mkvmerge_input(
+        cls,
+        video_path: Path,
+        remux_path: Path,
+        ffmpeg_bin: str | None,
+        keep_old_subs: bool,
+        progress_callback: Callable[[str], None] | None,
+    ) -> tuple[Path, dict]:
+        try:
+            return video_path, await cls._inspect_tracks_with_mkvmerge(video_path)
+        except RuntimeError as mkv_error:
+            logging.info("[SOFTSUB INPUT] Trying FFmpeg for %s: %s", video_path, mkv_error)
+            try:
+                if not ffmpeg_bin:
+                    raise FileNotFoundError("ابزار FFmpeg برای تبدیل فایل واسط MKV پیدا نشد.")
+                info = await cls._inspect_tracks_with_ffprobe(video_path)
+                cmd = [
+                    ffmpeg_bin, "-nostdin", "-hide_banner", "-v", "error", "-xerror", "-n",
+                    "-i", str(video_path),
+                    "-map", "0:V", "-map", "0:a?", "-map", "0:t?",
+                    "-c", "copy", "-abort_on", "empty_output",
+                ]
+                if keep_old_subs:
+                    subtitle_tracks = cls._subtitle_tracks_from_info(info)
+                    embedded = cls._select_english_track(subtitle_tracks, text_only=False)
+                    if embedded:
+                        cmd.extend(["-map", f"0:{embedded['id']}"])
+                        if embedded["codec_id"] == "mov_text":
+                            cmd.extend(["-c:s", "srt"])
+                if progress_callback:
+                    progress_callback("در حال آماده‌سازی ویدئو برای MKV بدون انکود دوباره...")
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd, str(remux_path),
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                try:
+                    _, stderr = await proc.communicate()
+                except asyncio.CancelledError:
+                    if proc.returncode is None:
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
+                    await proc.wait()
+                    raise
+                if proc.returncode != 0 or stderr:
+                    details = stderr.decode("utf-8", errors="replace").strip()[-4000:]
+                    raise RuntimeError(f"FFmpeg نتوانست فایل را کپی کند (exit={proc.returncode}): {details}")
+                return remux_path, await cls._inspect_tracks_with_mkvmerge(remux_path)
+            except (OSError, RuntimeError) as recovery_error:
+                raise RuntimeError(
+                    f"آماده‌سازی ویدئوی ورودی برای SoftSub ممکن نشد: {video_path}\n"
+                    f"{mkv_error}\n{recovery_error}"
+                ) from recovery_error
+
+    @classmethod
     async def merge_softsub(
         cls,
         video_path: Path,
@@ -1363,20 +1430,8 @@ class MKVService:
             )
         if require_fa_sub and fa_sub_path is None:
             raise ValueError("برای ساخت SoftSub معتبر، زیرنویس فارسی الزامی است.")
-        embedded = None
-        if keep_old_subs:
-            embedded = await cls.preferred_english_track(
-                video_path, text_only=output_path.suffix.casefold() in cls.MP4_EXTENSIONS
-            )
-        kept_embedded_en_id = embedded["id"] if embedded else None
-        if embedded:
-            en_sub_path = None
-        if require_en_sub and en_sub_path is None and embedded is None:
-            raise ValueError("زیرنویس انگلیسی برای این خروجی الزامی است.")
         if fa_sub_path is not None:
             fa_sub_path = cls.validate_subtitle_file(fa_sub_path, "زیرنویس فارسی")
-        if en_sub_path is not None:
-            en_sub_path = cls.validate_subtitle_file(en_sub_path, "زیرنویس انگلیسی")
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         mkvmerge_bin = cls._get_mkvmerge_bin()
@@ -1395,8 +1450,30 @@ class MKVService:
         clean_fa_sub: Path | None = None
         clean_en_sub: Path | None = None
         staging_output_path = output_path.with_name(f"_temp_softsub_{uid}{output_path.suffix}")
+        remux_input_path = output_path.with_name(f"_temp_softsub_source_{uid}.mkv")
 
         try:
+            mux_input_path = video_path
+            mkv_info = {}
+            if not is_mp4_output:
+                mux_input_path, mkv_info = await cls._prepare_mkvmerge_input(
+                    video_path, remux_input_path, ffmpeg_bin, keep_old_subs, progress_callback,
+                )
+
+            embedded = None
+            if keep_old_subs:
+                if is_mp4_output or mux_input_path.suffix.casefold() in cls.MP4_EXTENSIONS:
+                    embedded = await cls.preferred_english_track(mux_input_path, text_only=is_mp4_output)
+                else:
+                    embedded = cls._select_english_track(cls._subtitle_tracks_from_info(mkv_info), text_only=False)
+            kept_embedded_en_id = embedded["id"] if embedded else None
+            if embedded:
+                en_sub_path = None
+            if require_en_sub and en_sub_path is None and embedded is None:
+                raise ValueError("زیرنویس انگلیسی برای این خروجی الزامی است.")
+            if en_sub_path is not None:
+                en_sub_path = cls.validate_subtitle_file(en_sub_path, "زیرنویس انگلیسی")
+
             if fa_sub_path is not None:
                 clean_fa_sub = output_path.with_name(f"_soft_clean_fa_{uid}{fa_sub_path.suffix}")
                 clean_fa_sub.write_text(
@@ -1487,8 +1564,7 @@ class MKVService:
                 return output_path
 
             # MKV output path via mkvmerge
-            info = await cls.inspect_tracks(video_path)
-            tracks = info.get("tracks", [])
+            tracks = mkv_info.get("tracks", [])
 
             cmd = [
                 mkvmerge_bin,
@@ -1504,11 +1580,11 @@ class MKVService:
                     cmd.extend(["--track-name", f"{tid}:{brand}"])
 
             extracted_mp4_en: Path | None = None
-            if kept_embedded_en_id is not None and video_path.suffix.casefold() in cls.MP4_EXTENSIONS:
+            if kept_embedded_en_id is not None and mux_input_path.suffix.casefold() in cls.MP4_EXTENSIONS:
                 # If source is MP4 and destination is MKV, extract mov_text via FFmpeg first
                 extracted_mp4_en = output_path.with_name(f"_soft_emb_en_{uid}.srt")
-                await cls.extract_subtitle_track(video_path, int(kept_embedded_en_id), extracted_mp4_en)
                 clean_en_sub = extracted_mp4_en
+                await cls.extract_subtitle_track(mux_input_path, int(kept_embedded_en_id), clean_en_sub)
                 kept_embedded_en_id = None
 
             if kept_embedded_en_id is not None:
@@ -1526,7 +1602,7 @@ class MKVService:
             else:
                 cmd.append("--no-subtitles")
 
-            cmd.append(str(video_path))
+            cmd.append(str(mux_input_path))
 
             if clean_fa_sub:
                 cmd.extend([
@@ -1572,10 +1648,6 @@ class MKVService:
             await proc.wait()
             mkvmerge_output = "".join(output_chunks).strip()
             if proc.returncode not in (0, 1):
-                try:
-                    output_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
                 diagnostic = mkvmerge_output[-8000:] or "(mkvmerge produced no diagnostic output)"
                 raise RuntimeError(
                     f"mkvmerge failed with code {proc.returncode}. "
@@ -1598,6 +1670,7 @@ class MKVService:
 
         finally:
             staging_output_path.unlink(missing_ok=True)
+            remux_input_path.unlink(missing_ok=True)
             if clean_fa_sub and clean_fa_sub.exists():
                 clean_fa_sub.unlink(missing_ok=True)
             if clean_en_sub and clean_en_sub.exists():

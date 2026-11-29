@@ -48,7 +48,7 @@ class HandBrakeService:
     ) -> Path | None:
         embedded = await MKVService.preferred_english_track(video_path, text_only=True)
         if embedded:
-            ext = MKVService.subtitle_extension_for_codec(embedded.get("codec", ""))
+            ext = MKVService.subtitle_extension_for_codec(embedded.get("codec_id") or embedded["codec"])
             extracted = temp_en_out.with_suffix(ext)
             try:
                 await MKVService.extract_subtitle_track(video_path, embedded["id"], extracted)
@@ -284,8 +284,14 @@ class HandBrakeService:
                     "فایل واسط HandBrake باید دقیقاً یک ترک زیرنویس اصلی داشته باشد؛ "
                     f"تعداد فعلی: {len(mux_subtitle_tracks)}"
                 )
-            if is_ass_format and MKVService.subtitle_extension_for_codec(mux_subtitle_tracks[0]["codec"]) not in (".ass", ".ssa"):
-                raise RuntimeError("ترک زیرنویس فایل واسط با فرمت ASS/SSA ذخیره نشده است.")
+            mux_subtitle = mux_subtitle_tracks[0]
+            # mkvmerge labels both ASS and SSA as SubStationAlpha.
+            mux_codec = mux_subtitle.get("codec_id") or mux_subtitle["codec"]
+            if is_ass_format and MKVService.subtitle_extension_for_codec(mux_codec) not in (".ass", ".ssa"):
+                raise RuntimeError(
+                    "ترک زیرنویس فایل واسط با فرمت ASS/SSA ذخیره نشده است. "
+                    f"کدک شناسایی‌شده: {mux_codec}"
+                )
             audio_cli_flags = await cls._build_all_audio_cli_flags(
                 video_path=video_path,
                 target_resolution=target_resolution

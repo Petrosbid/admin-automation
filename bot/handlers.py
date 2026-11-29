@@ -252,10 +252,15 @@ async def cb_change_single_monitor_site_url(call: CallbackQuery, state: FSMConte
     kb = InlineKeyboardBuilder()
     kb.row(InlineKeyboardButton(text="🔙 انصراف و بازگشت", callback_data="cfgsec:monitor"))
 
+    url_prompt = (
+        "✏️ لینک جدید RSS را بفرستید (مثلاً `https://psarips.is/feed/`)."
+        if site_key == "psa"
+        else "✏️ لطفاً **لینک (دامنه) جدید سایت** را ارسال کنید (مثلاً `https://digimoviez54.top/`):"
+    )
     await call.message.edit_text(
         f"🔗 **تغییر آدرس سایت {title} (`{site_key}`)**\n\n"
         f"🔹 آدرس فعلی (برای کپی لمس کنید):\n`{current_url}`\n\n"
-        "✏️ لطفاً **لینک (دامنه) جدید سایت** را ارسال کنید (مثلاً `https://digimoviez54.top/`):",
+        f"{url_prompt}",
         reply_markup=kb.as_markup(),
         parse_mode="Markdown"
     )
@@ -350,7 +355,7 @@ async def cb_monitor_menu(call: CallbackQuery):
     await call.message.edit_text(
         "📡 **پنل مانیتورینگ خودکار ۵ سایت**\n\n"
         f"🌐 **سایت‌های تحت رصد:**\n{sites_block}\n\n"
-        f"⏱ بازه رفرش خودکار: هر `{interval // 60}` دقیقه یک‌بار\n"
+        f"⏱ بازه بررسی خودکار: هر `{interval // 60}` دقیقه یک‌بار\n"
         f"📊 وضعیت کلی مانیتورینگ: {'🟢 فعال' if enabled else '🔴 غیرفعال'}\n\n"
         "💡 برای تغییر آدرس سایت‌ها یا خاموش/روشن کردن هر سایت، دکمه **«⚙️ مدیریت لینک...»** را بزنید.",
         reply_markup=monitor_menu_kb(enabled),
@@ -368,7 +373,7 @@ async def cb_monitor_toggle(call: CallbackQuery):
 
 @router.message(Command("monitor_browser"))
 async def cmd_monitor_browser(message: Message):
-    """Launch headed Playwright Chromium and open all enabled monitor sites."""
+    """Launch headed Playwright Chromium for enabled HTML monitor sites."""
     if not message.from_user or not is_admin(message.from_user.id):
         return
     wait = await message.answer("در حال راه‌اندازی Chromium با Playwright...")
@@ -397,7 +402,7 @@ async def cb_monitor_open_captcha(call: CallbackQuery):
 
 @router.callback_query(F.data == "mon:check_now")
 async def cb_monitor_check_now(call: CallbackQuery):
-    await call.message.edit_text("⏳ در حال رفرش و بررسی فوری سایت‌های فعال...", parse_mode="Markdown")
+    await call.message.edit_text("⏳ در حال بررسی فوری سایت‌های فعال...", parse_mode="Markdown")
     counts = await monitor_service.check_all_sites_once(call.bot, notify_on_first_seed=True)
     total_new = sum(counts.values())
     enabled = bool(cfg.get("monitor", "enabled", True))

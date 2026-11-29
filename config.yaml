@@ -28,7 +28,7 @@ monitor:
       url: "https://pahe.ink/"
     psa:
       enabled: true
-      url: "https://psa.wf/"
+      url: "https://psarips.is/feed/"
     yts:
       enabled: true
       url: "https://yts.gg/home"
