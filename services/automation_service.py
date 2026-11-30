@@ -1840,6 +1840,7 @@ class AutomationService:
         if res_path.suffix.casefold() in {".mp4", ".m4v", ".mov"}:
             verified_tracks = await MKVService._verify_muxed_subtitle_languages(
                 res_path,
+                matroska=res_path.suffix.casefold() == ".mp4",
                 require_fa_sub=True,
                 fa_lang=cfg.get("branding", "sub_fa_language", "per"),
                 en_lang=cfg.get("branding", "sub_en_language", "eng"),

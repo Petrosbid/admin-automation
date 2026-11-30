@@ -353,6 +353,7 @@ class HandBrakeService:
                 await MKVService.merge_softsub(
                     video_path=temp_hb_encoded,
                     output_path=temp_final_output,
+                    native_mp4=True,
                     fa_sub_path=None,
                     en_sub_path=ready_en_srt,
                     keep_old_subs=False,
@@ -364,6 +365,7 @@ class HandBrakeService:
                 await MKVService.merge_softsub(
                     video_path=temp_hb_encoded,
                     output_path=temp_final_output,
+                    native_mp4=True,
                     keep_old_subs=False,
                     custom_brand=brand,
                 )

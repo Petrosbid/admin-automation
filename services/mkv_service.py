@@ -238,7 +238,7 @@ class MKVService:
     async def _extract_mp4_subtitle_text(
         cls,
         video_path: Path,
-        track: dict,
+        subtitle_index: int,
         language_label: str,
     ) -> tuple[int, str]:
         """
@@ -249,16 +249,12 @@ class MKVService:
         if not ffmpeg_bin:
             raise FileNotFoundError("برای بررسی محتوای زیرنویس MP4، FFmpeg پیدا نشد.")
 
-        stream_index = track.get("id")
-        if stream_index is None:
-            raise RuntimeError(f"شناسه Stream زیرنویس {language_label} در MP4 مشخص نیست.")
-
         cmd = [
             ffmpeg_bin,
             "-hide_banner",
             "-loglevel", "error",
             "-i", str(video_path),
-            "-map", f"0:{int(stream_index)}",
+            "-map", f"0:s:{subtitle_index}",
             "-f", "srt",
             "-",
         ]
@@ -413,11 +409,17 @@ class MKVService:
         require_en_sub: bool = False,
         fa_lang: str = "per",
         en_lang: str = "eng",
+        matroska: bool = False,
     ) -> list[dict]:
         if not output_path.is_file() or output_path.stat().st_size <= 0:
             raise RuntimeError(f"فایل خروجی سافت‌ساب ساخته نشده یا خالی است: {output_path}")
 
-        if output_path.suffix.casefold() in cls.MP4_EXTENSIONS:
+        if matroska:
+            info = await cls._inspect_tracks_with_mkvmerge(output_path)
+            if info["container"].get("type") != "Matroska":
+                raise RuntimeError(f"Expected Matroska softsub output: {output_path}")
+            tracks = cls._subtitle_tracks_from_info(info)
+        elif output_path.suffix.casefold() in cls.MP4_EXTENSIONS:
             tracks = await cls._list_mp4_subtitle_tracks_ffprobe(output_path)
         else:
             tracks = await cls.list_subtitle_tracks(output_path)
@@ -442,7 +444,7 @@ class MKVService:
             )
 
         async def verify_language_content(aliases: set[str], label: str) -> None:
-            candidates = [track for track in tracks if matches(track, aliases)]
+            candidates = [index for index, track in enumerate(tracks) if matches(track, aliases)]
             if not candidates:
                 found = ", ".join(
                     str(track.get("language") or track.get("language_ietf") or "und")
@@ -457,11 +459,11 @@ class MKVService:
                 return
 
             failures: list[str] = []
-            for track in candidates:
+            for index in candidates:
                 try:
                     cue_count, _caption_text = await cls._extract_mp4_subtitle_text(
                         output_path,
-                        track,
+                        index,
                         label,
                     )
                     if cue_count > 0:
@@ -1403,12 +1405,18 @@ class MKVService:
         progress_callback: Callable[[str], None] = None,
         require_fa_sub: bool = False,
         require_en_sub: bool = False,
+        *,
+        native_mp4: bool = False,
     ) -> Path:
         video_path = Path(video_path).expanduser().resolve()
         output_path = Path(output_path).expanduser().resolve()
         if not video_path.is_file() or video_path.stat().st_size <= 0:
             raise FileNotFoundError(f"فایل ویدئوی ورودی پیدا نشد یا خالی است: {video_path}")
-        if output_path.suffix.casefold() in cls.MP4_EXTENSIONS:
+        # SoftSub release names retain .mp4 while MKVToolNix writes Matroska.
+        # HandBrake explicitly requests a native MP4 for its final encode.
+        suffix = output_path.suffix.casefold()
+        is_mp4_output = suffix in cls.MP4_EXTENSIONS and (suffix != ".mp4" or native_mp4)
+        if is_mp4_output:
             logging.info(
                 "[MP4 SOFTSUB SERVICE ENTRY] pipeline=%s module=%s python=%s cwd=%s "
                 "source=%s output=%s fa_sub=%s en_sub=%s",
@@ -1433,7 +1441,6 @@ class MKVService:
         fa_lang = cfg.get("branding", "sub_fa_language", "per")
         en_lang = cfg.get("branding", "sub_en_language", "eng")
 
-        is_mp4_output = output_path.suffix.casefold() in cls.MP4_EXTENSIONS
         if is_mp4_output and not ffmpeg_bin:
             raise FileNotFoundError("برای ساخت SoftSub با پسوند MP4، نصب/تنظیم FFmpeg الزامی است.")
 
@@ -1454,9 +1461,9 @@ class MKVService:
             embedded = None
             if keep_old_subs:
                 if is_mp4_output or mux_input_path.suffix.casefold() in cls.MP4_EXTENSIONS:
-                    embedded = await cls.preferred_english_track(mux_input_path, text_only=is_mp4_output)
+                    embedded = await cls.preferred_english_track(mux_input_path, text_only=is_mp4_output or suffix == ".mp4")
                 else:
-                    embedded = cls._select_english_track(cls._subtitle_tracks_from_info(mkv_info), text_only=False)
+                    embedded = cls._select_english_track(cls._subtitle_tracks_from_info(mkv_info), text_only=suffix == ".mp4")
             kept_embedded_en_id = embedded["id"] if embedded else None
             if embedded:
                 en_sub_path = None
@@ -1649,8 +1656,9 @@ class MKVService:
 
             await cls._verify_muxed_subtitle_languages(
                 staging_output_path,
-                require_fa_sub=require_fa_sub,
-                require_en_sub=require_en_sub,
+                require_fa_sub=require_fa_sub or clean_fa_sub is not None,
+                require_en_sub=require_en_sub or clean_en_sub is not None or embedded is not None,
+                matroska=True,
                 fa_lang=fa_lang,
                 en_lang=en_lang,
             )
