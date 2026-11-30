@@ -229,11 +229,12 @@ def set_download_file_name(name: str) -> None:
 
 
 class QueueManager:
-    QUEUE_TYPES = ("download", "mkvtoolnix", "handbrake", "upload")
+    QUEUE_TYPES = ("download", "ftp_download", "mkvtoolnix", "handbrake", "upload")
 
     QUEUE_LABELS = {
         "mkvtoolnix": "🎬 سافت‌ساب (MKVToolNix)",
         "handbrake": "🔥 هاردساب / انکود (HandBrake)",
+        "ftp_download": "📥 دانلود از سرور (FTP)",
         "download": "📥 دانلود فایل",
         "upload": "☁️ آپلود به سرور (FTP)",
     }
@@ -757,7 +758,7 @@ class QueueManager:
                 task.progress = "100%"
                 task.is_finished = True
                 result_path = str(res) if isinstance(res, (str, Path)) else ""
-                if task.queue_type == "download" and isinstance(res, list) and res and isinstance(res[0], Path):
+                if task.queue_type in ("download", "ftp_download") and isinstance(res, list) and res and isinstance(res[0], Path):
                     result_path = str(res[0])
                 _record_daily_activity(
                     "task_completed",
@@ -898,6 +899,7 @@ class QueueManager:
         counts = {
             "handbrake": _count("handbrake_workers", 2),
             "mkvtoolnix": _count("mkvtoolnix_workers", 1),
+            "ftp_download": _count("ftp_download_workers", 1),
             "download": _count("download_workers", 1),
             "upload": _count("upload_workers", 1),
         }

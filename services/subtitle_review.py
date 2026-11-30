@@ -158,17 +158,22 @@ async def _english_dialogue(
             logging.exception("Could not read English timing reference %s", sidecar)
 
     for source in sources:
-        try:
-            track = await MKVService.preferred_english_track(source, text_only=True)
-            if track:
-                codec = track.get("codec", "")
-                dest = folder / ("embedded" + MKVService.subtitle_extension_for_codec(codec))
-                await MKVService.extract_subtitle_track(source, track["id"], dest, codec)
-                if cues := dialogue(dest, folder, "en"):
-                    return cues, source
-        except Exception:
-            logging.exception("Could not extract the English timing reference from %s", source)
+        if cues := await _embedded_dialogue(source, folder):
+            return cues, source
     return [], None
+
+
+async def _embedded_dialogue(source: Path, folder: Path) -> list[Cue]:
+    try:
+        track = await MKVService.preferred_english_track(source, text_only=True)
+        if track:
+            codec = track.get("codec", "")
+            dest = folder / ("embedded" + MKVService.subtitle_extension_for_codec(codec))
+            await MKVService.extract_subtitle_track(source, track["id"], dest, codec)
+            return dialogue(dest, folder, "en")
+    except Exception:
+        logging.exception("Could not extract the English timing reference from %s", source)
+    return []
 
 
 def _timestamp(ms: int) -> str:
@@ -182,6 +187,7 @@ async def sample_report(
         fa: Path,
         offset: int = 0,
         preferred_video: Path | None = None,
+        review_video: Path | None = None,
 ) -> str:
     with TemporaryDirectory() as tmp:
         folder = Path(tmp)
@@ -189,11 +195,14 @@ async def sample_report(
                    for start, end, line in dialogue(fa, folder, "fa") if end + offset > 0]
         if not persian:
             return "⚠️ دیالوگ فارسی قابل‌خواندن پیدا نشد. زیرنویس را دستی بررسی کنید."
-        english, reference = await _english_dialogue(base_dir, episode, videos, folder, preferred_video)
+        reference = review_video
+        english = await _embedded_dialogue(review_video, folder) if review_video else []
+        if not english:
+            english, reference = await _english_dialogue(base_dir, episode, videos, folder, preferred_video)
 
     if reference:
         reference_name = html.escape(reference.name[:120])
-        lines = [f"<b>مرجع انگلیسی FullHD</b>  ·  <code>{reference_name}</code>"]
+        lines = [f"<b>مرجع انگلیسی</b>  ·  <code>{reference_name}</code>"]
     else:
         lines = ["⚠️ مرجع انگلیسی FullHD پیدا نشد. زمان‌های فارسی را با ویدیو بررسی کنید."]
     if offset:

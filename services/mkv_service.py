@@ -1107,8 +1107,6 @@ class MKVService:
         brand: str,
         fa_lang: str,
         en_lang: str,
-        fa_default: bool,
-        fa_forced: bool,
         require_fa_sub: bool = False,
         require_en_sub: bool = False,
         progress_callback: Callable[[str], None] = None
@@ -1120,8 +1118,6 @@ class MKVService:
         3) Remux video/audio with stream-copy and encode subtitles to mov_text (tx3g),
            explicitly writing MP4 handler_name & title on every video, audio, and
            subtitle stream so branding and track names appear in all players.
-        4) Use clean 'default' disposition (avoiding 'forced' on full MP4 mov_text
-           tracks, which causes players to hide or misclassify the subtitle).
         """
         uid = uuid.uuid4().hex[:8]
         temp_subs_to_cleanup: list[Path] = []
@@ -1173,7 +1169,7 @@ class MKVService:
                     "path": fa_srt_ready,
                     "language": cls._mp4_language_tag(fa_lang, "per"),
                     "name": brand,
-                    "default": bool(fa_default or require_fa_sub),
+                    "disposition": "default+forced",
                     "label": "FA",
                 })
             if en_srt_ready is not None:
@@ -1181,7 +1177,7 @@ class MKVService:
                     "path": en_srt_ready,
                     "language": cls._mp4_language_tag(en_lang, "eng"),
                     "name": brand,
-                    "default": False,
+                    "disposition": "0",
                     "label": "EN",
                 })
 
@@ -1260,10 +1256,7 @@ class MKVService:
                     f"-metadata:s:s:{sub_index}", f"handler_name={track_name}",
                     f"-metadata:s:s:{sub_index}", f"title={track_name}",
                 ])
-                # In MP4 (tx3g), use clean 'default' disposition without 'forced'
-                # so standard players list and auto-select the track properly.
-                disposition = "default" if subtitle_input["default"] else "0"
-                ff_cmd.extend([f"-disposition:s:{sub_index}", disposition])
+                ff_cmd.extend([f"-disposition:s:{sub_index}", subtitle_input["disposition"]])
 
             logging.info(
                 "[MP4 SOFTSUB] source=%s output=%s video_streams=%d audio_streams=%d subtitle_inputs=%s",
@@ -1439,8 +1432,6 @@ class MKVService:
         brand = custom_brand or cfg.get("branding", "global_title_and_track_name", ".::EmpireBestTv.Com::.")
         fa_lang = cfg.get("branding", "sub_fa_language", "per")
         en_lang = cfg.get("branding", "sub_en_language", "eng")
-        fa_default = bool(cfg.get("branding", "fa_default_flag", True))
-        fa_forced = bool(cfg.get("branding", "fa_forced_flag", True))
 
         is_mp4_output = output_path.suffix.casefold() in cls.MP4_EXTENSIONS
         if is_mp4_output and not ffmpeg_bin:
@@ -1521,8 +1512,6 @@ class MKVService:
                     brand=brand,
                     fa_lang=fa_lang,
                     en_lang=en_lang,
-                    fa_default=fa_default,
-                    fa_forced=fa_forced,
                     require_fa_sub=mp4_require_fa_sub,
                     require_en_sub=mp4_require_en_sub,
                     progress_callback=progress_callback
@@ -1608,8 +1597,8 @@ class MKVService:
                 cmd.extend([
                     "--language", f"0:{fa_lang}",
                     "--track-name", f"0:{brand}",
-                    "--default-track-flag", f"0:{'yes' if fa_default else 'no'}",
-                    "--forced-display-flag", f"0:{'yes' if fa_forced else 'no'}",
+                    "--default-track-flag", "0:yes",
+                    "--forced-display-flag", "0:yes",
                     "--sub-charset", "0:UTF-8",
                     str(clean_fa_sub),
                 ])

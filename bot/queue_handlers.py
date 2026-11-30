@@ -13,6 +13,7 @@ router = Router()
 PAGE_SIZE = 5  # نمایش ۵ کارت پراسس با جزئیات کامل در هر صفحه
 
 QUEUE_HEADERS = {
+    "ftp_download": "📥 دانلود از سرور (FTP)",
     "download": "📥 DOWNLOAD (دانلودر)",
     "mkvtoolnix": "🎬 SOFTSUB (سافت‌ساب)",
     "handbrake": "🔥 HARDSUB / ENCODE (هندبریک)",
@@ -38,7 +39,7 @@ def _extract_task_paths_info(t: QueueTask) -> dict[str, str]:
     }
     args = t.args or ()
 
-    if t.queue_type == "download":
+    if t.queue_type in ("download", "ftp_download"):
         # در دانلودها آرگومان‌ها یا (target_link, dest_dir) هستند یا (bot, chat_id, target_link, dest_dir)
         dest_p = None
         for a in args:
@@ -105,7 +106,7 @@ def _parse_metrics_by_type(queue_type: str, raw_prog: str) -> dict[str, str]:
         res["pct_float"] = float(m_pct.group(1))
         res["has_pct"] = True
 
-    if queue_type == "download":
+    if queue_type in ("download", "ftp_download"):
         # پشتیبانی از خروجی aria2c مثلاً: [#12ab 450MiB/1.2GiB(37%) CN:16 DL:24.5MiB ETA:32s]
         # و خروجی qBittorrent مثلاً: 45.2% | سرعت: 18.4 MB/s | دانلود شده: 512 / 1100 MB
         m_aria_size = re.search(r"(\d+(?:\.\d+)?(?:KiB|MiB|GiB|B|MB|GB)\s*/\s*\d+(?:\.\d+)?(?:KiB|MiB|GiB|B|MB|GB))", clean, re.I)
@@ -162,7 +163,7 @@ def _format_task_card_html(t: QueueTask, pending_pos: tuple[int, int] = (0, 0)) 
     metrics = _parse_metrics_by_type(t.queue_type, t.progress)
 
     filename = p_info["file_name"]
-    safe_file = html.escape(smart_middle_truncate(filename, 120) if t.queue_type == "download" else filename[:60])
+    safe_file = html.escape(smart_middle_truncate(filename, 120) if t.queue_type in ("download", "ftp_download") else filename[:60])
     safe_dest = html.escape(p_info["dest_dir"][:55])
     safe_status = html.escape(str(t.status))
     elapsed = getattr(t, "elapsed_str", "00:00")
@@ -177,7 +178,7 @@ def _format_task_card_html(t: QueueTask, pending_pos: tuple[int, int] = (0, 0)) 
     ]
 
     if safe_dest:
-        dest_label = "☁️ مقصد سرور" if t.queue_type == "upload" else ("📂 محل دانلود" if t.queue_type == "download" else "📂 مسیر خروجی")
+        dest_label = "☁️ مقصد سرور" if t.queue_type == "upload" else ("📂 محل دانلود" if t.queue_type in ("download", "ftp_download") else "📂 مسیر خروجی")
         lines.append(f"┃ {dest_label}: <code>{safe_dest}</code>")
 
     lines.append(f"┃ 📊 <b>وضعیت:</b> <code>{safe_status}{pos_badge}</code>  ▏  ⏱ <code>{elapsed}</code>")
@@ -189,7 +190,7 @@ def _format_task_card_html(t: QueueTask, pending_pos: tuple[int, int] = (0, 0)) 
 
         detail_parts = []
         if metrics["transferred"]:
-            lbl = "📦 دانلود شده" if t.queue_type == "download" else "📦 ارسال شده"
+            lbl = "📦 دانلود شده" if t.queue_type in ("download", "ftp_download") else "📦 ارسال شده"
             detail_parts.append(f"{lbl}: <code>{html.escape(metrics['transferred'])}</code>")
         if metrics["speed"]:
             lbl = "🎞 سرعت رندر" if t.queue_type == "handbrake" else "⚡ سرعت"

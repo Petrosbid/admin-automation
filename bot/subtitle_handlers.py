@@ -1288,13 +1288,14 @@ async def _review_next(
         plans: dict[str, AutomationPlan] | None = None,
 ) -> bool:
     plans = plans or {}
-    groups: dict[tuple[str, Path, Path], set[Path]] = {}
+    groups: dict[tuple[str, Path, Path, Path | None], set[Path]] = {}
     for episode, video, fa in candidates:
         if fa.is_file():
             plan = plans.get(episode)
             base_dir = plan.base_dir if plan else review_base_dir(video)
-            groups.setdefault((episode, base_dir, fa.resolve()), set()).add(video.resolve())
-    for (episode, base_dir, fa), selected_videos in groups.items():
+            review_video = video.resolve() if episode != "MOVIE" else None
+            groups.setdefault((episode, base_dir, fa.resolve(), review_video), set()).add(video.resolve())
+    for (episode, base_dir, fa, review_video), selected_videos in groups.items():
         videos = sorted(selected_videos)
         signature = [
             episode, str(base_dir), str(fa), fa.stat().st_mtime_ns, offset,
@@ -1313,10 +1314,10 @@ async def _review_next(
         label = f"{title} · {episode}" if episode != "MOVIE" else title
         header = (
             "⏱ <b>بررسی هماهنگی زیرنویس فارسی</b>\n"
-            f"{html.escape(label[:120])}  ·  {len(videos)} فایل برای پردازش\n"
+            f"{html.escape(label[:120])}  ·  {html.escape(review_video.name) if review_video else str(len(videos)) + ' فایل برای پردازش'}\n"
             f"<b>زیرنویس فارسی</b>  ·  <code>{html.escape(fa.name[:120])}</code>"
         )
-        await call.message.edit_text(f"{header}\n\nدر حال آماده‌سازی نمونه‌های FullHD…", parse_mode="HTML")
+        await call.message.edit_text(f"{header}\n\nدر حال آماده‌سازی نمونه‌ها…", parse_mode="HTML")
         try:
             report = await sample_report(
                 base_dir,
@@ -1325,6 +1326,7 @@ async def _review_next(
                 fa,
                 offset,
                 preferred_video=plan.fullhd_source_video if plan else None,
+                review_video=review_video,
             )
         except (OSError, ValueError):
             logging.exception("Could not sample %s", fa)
@@ -3020,7 +3022,7 @@ async def _watch_remote_subtitle_media_sync(
         if task.started_ts:
             progress = html.escape(str(task.progress or task.status))
         else:
-            progress = "در صف دانلود، منتظر نوبت"
+            progress = "در صف دانلود FTP، منتظر نوبت"
         filename = html.escape(getattr(task, "download_name", "")[:160])
         file_line = f"📄 فایل: <code>{filename}</code>\n" if filename else ""
         status_text = (
@@ -3140,7 +3142,7 @@ async def _start_remote_subtitle_media_sync(
     target_dir.mkdir(parents=True, exist_ok=True)
     if is_movie:
         task = await queue_engine.add_task(
-            "download",
+            "ftp_download",
             f"FTP Movie Sync [{remote_path}]: {target_dir.name}",
             CuteFTPService.download_movie_files,
             remote_path,
@@ -3150,7 +3152,7 @@ async def _start_remote_subtitle_media_sync(
         )
     else:
         task = await queue_engine.add_task(
-            "download",
+            "ftp_download",
             f"FTP Episode Sync [{remote_path}]: {', '.join(episode_tags)}",
             CuteFTPService.download_episode_files,
             remote_path,
@@ -3166,7 +3168,7 @@ async def _start_remote_subtitle_media_sync(
         else f"🎞 قسمت‌ها: <code>{html.escape(', '.join(episode_tags))}</code>"
     )
     status_text = (
-        "📥 <b>درخواست دریافت فایل‌ها از سرور در صف دانلود قرار گرفت.</b>\n"
+        "📥 <b>درخواست دریافت فایل‌ها از سرور در صف دانلود FTP قرار گرفت.</b>\n"
         f"{title_line}\n"
         f"📁 مقصد: <code>{html.escape(str(target_dir))}</code>\n"
         f"☁️ سرور: <b>{html.escape(str(server_info.get('server_name') or server_id))}</b>\n"

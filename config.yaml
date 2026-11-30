@@ -11,6 +11,7 @@ concurrency:
   handbrake_workers: 3
   mkvtoolnix_workers: 1
   download_workers: 5
+  ftp_download_workers: 1
   upload_workers: 1
 
 monitor:
@@ -62,8 +63,6 @@ branding:
   global_title_and_track_name: ".::EmpireBestTv.Com::."
   sub_fa_language: "per"
   sub_en_language: "eng"
-  fa_default_flag: true
-  fa_forced_flag: true
 
 subtitle_sync:
   always_auto_sync: false
