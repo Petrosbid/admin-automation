@@ -19,7 +19,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from core.config_loader import cfg
 from core.queue_manager import queue_engine, safe_throttled_edit_text
 from services.downloader_service import DownloaderService
-from services.subtitle_review import review_base_dir, sample_report
+from services.subtitle_review import review_base_dir, sample_report, save_aligned_subtitle
 from services.subtitle_service import SubtitleService
 from services.mkv_service import MKVService
 from services.handbrake_service import HandBrakeService
@@ -1288,51 +1288,61 @@ async def _review_next(
         plans: dict[str, AutomationPlan] | None = None,
 ) -> bool:
     plans = plans or {}
-    groups: dict[tuple[str, Path, Path, Path | None], set[Path]] = {}
-    for episode, video, fa in candidates:
-        if fa.is_file():
-            plan = plans.get(episode)
-            base_dir = plan.base_dir if plan else review_base_dir(video)
-            review_video = video.resolve() if episode != "MOVIE" else None
-            groups.setdefault((episode, base_dir, fa.resolve(), review_video), set()).add(video.resolve())
-    for (episode, base_dir, fa, review_video), selected_videos in groups.items():
-        videos = sorted(selected_videos)
-        signature = [
-            episode, str(base_dir), str(fa), fa.stat().st_mtime_ns, offset,
-            [[str(video), video.stat().st_mtime_ns if video.is_file() else None] for video in videos],
-        ]
+    data = await state.get_data()
+    overrides = data.get("timing_subtitles", {})
+    for episode, video, original in candidates:
+        review_video = video.resolve()
+        override = overrides.get(str(review_video))
+        fa = Path(override) if override else original.resolve()
+        if not original.is_file():
+            continue
+        plan = plans.get(episode)
+        base_dir = plan.base_dir if plan else review_base_dir(video)
+        effective_offset = 0 if override else offset
+        signature = [episode, str(review_video), review_video.stat().st_mtime_ns,
+                     str(fa), fa.stat().st_mtime_ns, effective_offset]
         if signature in approved:
             continue
         token = uuid.uuid4().hex[:12]
-        if not approved:
+        if not data.get("timing_action"):
             await call.answer()
         await state.set_state(SubtitleStates.reviewing_timing)
         await state.update_data(timing_token=token, timing_approved=approved,
-                                timing_current=signature, timing_action=continuation)
-        plan = plans.get(episode)
-        title = plan.series_title if plan else AutomationService.format_clean_title(videos[0].stem)
+                                timing_current=signature, timing_action=continuation,
+                                timing_original=str(original.resolve()))
+        title = plan.series_title if plan else AutomationService.format_clean_title(video.stem)
         label = f"{title} · {episode}" if episode != "MOVIE" else title
         header = (
             "⏱ <b>بررسی هماهنگی زیرنویس فارسی</b>\n"
-            f"{html.escape(label[:120])}  ·  {html.escape(review_video.name) if review_video else str(len(videos)) + ' فایل برای پردازش'}\n"
+            f"{html.escape(label[:120])}  ·  {html.escape(review_video.name)}\n"
             f"<b>زیرنویس فارسی</b>  ·  <code>{html.escape(fa.name[:120])}</code>"
         )
         await call.message.edit_text(f"{header}\n\nدر حال آماده‌سازی نمونه‌ها…", parse_mode="HTML")
         try:
-            report = await sample_report(
+            selected_en = (data.get("sauto_final_en_map", {}).get(episode) if plan
+                           else data.get("en_sub_path"))
+            sidecar = _local_english_for_video(video)
+            if selected_en and (not sidecar or not sidecar.stem.casefold().startswith(video.stem.casefold() + ".")):
+                sidecar = Path(selected_en)
+            report, persian, english = await sample_report(
                 base_dir,
                 episode if episode != "MOVIE" else None,
-                [target.raw_video for target in plan.softsub_targets] if plan else videos,
+                [target.raw_video for target in plan.softsub_targets] if plan else [review_video],
                 fa,
-                offset,
+                effective_offset,
                 preferred_video=plan.fullhd_source_video if plan else None,
                 review_video=review_video,
+                english_sidecar=sidecar,
             )
         except (OSError, ValueError):
             logging.exception("Could not sample %s", fa)
             report = "⚠️ خواندن نمونه‌ها ممکن نشد. زیرنویس را روی ویدیو بررسی کنید."
+            persian, english = [], []
+        await state.update_data(timing_lines=[persian, english], timing_header=header)
         kb = InlineKeyboardBuilder()
         kb.button(text="✅ تأیید زمان‌بندی و ادامه", callback_data=f"timing:yes:{token}")
+        if persian and english:
+            kb.button(text="🔄 سینک با انتخاب دو دیالوگ", callback_data=f"timing:sync:{token}")
         kb.button(text="✏️ توقف برای اصلاح زیرنویس", callback_data=f"timing:no:{token}")
         kb.adjust(1)
         await call.message.edit_text(
@@ -1344,17 +1354,63 @@ async def _review_next(
 
 @router.callback_query(SubtitleStates.reviewing_timing, F.data.startswith("timing:"))
 async def cb_review_timing(call: CallbackQuery, state: FSMContext):
-    _, decision, token = call.data.split(":")
+    parts = call.data.split(":")
+    if len(parts) != 3:
+        return await call.answer("درخواست بررسی نامعتبر است.")
+    _, decision, token = parts
     data = await state.get_data()
     if token != data.get("timing_token"):
         return await call.answer("این بررسی دیگر فعال نیست.")
-    await state.update_data(timing_token=None)
-    if decision != "yes":
+    approved = data["timing_approved"]
+    _, video, video_stamp, fa, fa_stamp, offset = data["timing_current"]
+    persian, english = data["timing_lines"]
+    if decision not in {"sync", "yes", "no", "back"}:
+        match = re.fullmatch(r"(fa|en)([0-9])", decision)
+        if not match or int(match[2]) >= len(persian if match[1] == "fa" else english):
+            return await call.answer("شمارهٔ خط معتبر نیست.")
+    if decision == "sync" or decision.startswith("fa"):
+        pick_en = decision.startswith("fa")
+        next_token = uuid.uuid4().hex[:12]
+        kb = InlineKeyboardBuilder()
+        sections = [data["timing_header"]]
+        for language, cues in (("فارسی", persian), ("انگلیسی", english)):
+            lines = [f"<b>{language}</b>"]
+            for idx, (start, _, line) in enumerate(cues, 1):
+                time = SubtitleService._ms_to_srt_time(start)
+                lines.append(f"{idx}. <code>{time}</code>  {html.escape(line[:125])}")
+            sections.append("\n".join(lines))
+        if pick_en:
+            idx = int(decision[2:])
+            sections.append(f"خط فارسی {idx + 1} انتخاب شد. خط انگلیسی متناظر را انتخاب کنید.")
+        else:
+            sections.append("ابتدا شمارهٔ خط فارسی را انتخاب کنید.")
+        for idx in range(len(english if pick_en else persian)):
+            prefix = "en" if pick_en else "fa"
+            kb.button(text=str(idx + 1), callback_data=f"timing:{prefix}{idx}:{next_token}")
+        kb.adjust(5)
+        kb.row(InlineKeyboardButton(text="بازگشت به بررسی", callback_data=f"timing:back:{next_token}"))
+        await state.update_data(timing_token=next_token, timing_fa_index=int(decision[2:]) if pick_en else None)
+        await call.answer()
+        return await call.message.edit_text("\n\n".join(sections), parse_mode="HTML", reply_markup=kb.as_markup())
+    if decision.startswith("en"):
+        if data.get("timing_fa_index") is None:
+            return await call.answer("ابتدا خط فارسی را انتخاب کنید.")
+        shift = offset + english[int(decision[2:])][0] - persian[data["timing_fa_index"]][0]
+        try:
+            if Path(fa).stat().st_mtime_ns == fa_stamp and Path(video).stat().st_mtime_ns == video_stamp:
+                output = save_aligned_subtitle(Path(fa), Path(data["timing_original"]), Path(video), shift)
+                await state.update_data(timing_subtitles={**data.get("timing_subtitles", {}), video: str(output)})
+        except (OSError, ValueError):
+            logging.exception("Could not save aligned subtitle for %s", video)
+            return await call.answer("ذخیرهٔ زیرنویس ممکن نشد. مسیر فایل را بررسی کنید.", show_alert=True)
+    elif decision == "yes":
+        approved = [*approved, data["timing_current"]]
+    elif decision == "no":
         await state.clear()
         await call.answer()
         return await call.message.edit_text("عملیات متوقف شد. پس از اصلاح زیرنویس دوباره شروع کنید.",
                                             reply_markup=main_menu_kb())
-    approved = [*data["timing_approved"], data["timing_current"]]
+    await state.update_data(timing_token=None)
     action = data["timing_action"]
     await call.answer()
     if action[0] == "smart":
@@ -1404,6 +1460,7 @@ async def _execute_smart_automation_batch(
     batch_id = uuid.uuid4().hex[:10]
     batch_tasks = []
     skipped_items: list[str] = []
+    aligned = data.get("timing_subtitles", {})
 
     for plan in plans:
         key = plan.season_ep_tag if (plan.is_series and plan.season_ep_tag) else "MOVIE"
@@ -1490,7 +1547,7 @@ async def _execute_smart_automation_batch(
                 AutomationService.run_softsub_and_optional_upload,
                 st.raw_video,
                 st.output_file,
-                fa_sub,
+                Path(aligned.get(str(st.raw_video.resolve()), fa_sub)),
                 en_sub,
                 brand,
                 auto_upload,
@@ -1514,10 +1571,11 @@ async def _execute_smart_automation_batch(
                 f"HardSub [{ht.quality_tag}]: {ht.output_file.name}",
                 AutomationService.run_hardsub_or_encode_and_optional_upload,
                 ht,
-                fa_sub,
+                Path(aligned.get(str(ht.source_video.resolve()), fa_sub)),
                 en_sub,
                 brand,
                 auto_upload,
+                timing_reviewed=str(ht.source_video.resolve()) in aligned,
                 server_id=server_id,
                 batch_id=batch_id,
                 notify_completion=False,
@@ -4253,8 +4311,10 @@ async def _build_and_enqueue_jobs(data: dict, chosen_preset: dict | None, review
     for video in target_videos:
         quality = AutomationService.QUALITY_TAG.search(video.stem)
         title = video.stem[:quality.start()] if quality else video.stem
-        movie_titles.add(re.sub(r"[\W_]+", " ", title.casefold()).strip())
-    ambiguous_movies = len(target_videos) > 1 and (len(movie_titles) != 1 or "" in movie_titles)
+        title = AutomationService.format_clean_title(title) if title.strip(" ._-") else ""
+        movie_titles.add((re.sub(r"[\W_]+", " ", title.casefold()).strip(),
+                          AutomationService.extract_media_year(video.stem)))
+    ambiguous_movies = len(target_videos) > 1 and (len(movie_titles) != 1 or not all(name for name, _ in movie_titles))
 
     scheduled_ids = []
     total_vids = len(target_videos)
@@ -4298,6 +4358,7 @@ async def _build_and_enqueue_jobs(data: dict, chosen_preset: dict | None, review
             elif expected_batch_episode and en_ep and en_ep != expected_batch_episode:
                 video_en_sub = None
 
+        aligned = data.get("timing_subtitles", {}).get(str(vid.resolve()))
         if review_candidates is not None:
             if video_fa_sub:
                 review_episode = video_ep or AutomationService.extract_episode_tag(
@@ -4305,6 +4366,11 @@ async def _build_and_enqueue_jobs(data: dict, chosen_preset: dict | None, review
                 )
                 review_candidates.append((review_episode or "MOVIE", vid, video_fa_sub))
             continue
+
+        if aligned and video_fa_sub:
+            video_fa_sub = Path(aligned)
+        video_sync_mode = "reviewed" if aligned else sync_mode
+        video_offset = 0 if aligned else sync_offset_ms
 
         if video_en_sub is None:
             video_en_sub = _local_english_for_video(vid)
@@ -4332,8 +4398,8 @@ async def _build_and_enqueue_jobs(data: dict, chosen_preset: dict | None, review
                 video_en_sub,
                 True,
                 brand,
-                sync_mode,
-                sync_offset_ms,
+                video_sync_mode,
+                video_offset,
                 require_fa_sub=True,
             )
             scheduled_ids.append(f"📎 SoftSub (`{soft_out.name}` در `{soft_dir.name}/`): `{t_soft.task_id}`")
@@ -4357,8 +4423,8 @@ async def _build_and_enqueue_jobs(data: dict, chosen_preset: dict | None, review
                 chosen_preset["file"],
                 chosen_preset["name"],
                 secondary_sub,
-                sync_mode,
-                sync_offset_ms
+                video_sync_mode,
+                video_offset
             )
             scheduled_ids.append(f"🔥 HardSub (`{hard_out.name}` در `{hard_dir.name}/`): `{t_hard.task_id}`")
         elif mode in ("hardsub", "both") and chosen_preset:

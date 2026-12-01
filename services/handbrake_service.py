@@ -232,7 +232,7 @@ class HandBrakeService:
                 working_sub = output_media_path.with_name(f"_temp_sync_{unique_tag}{ext_lower}")
                 working_sub.write_text(SubtitleService.read_subtitle_safe(primary_srt_path), encoding="utf-8-sig")
 
-                if sync_mode == "auto" or cfg.get("subtitle_sync", "always_auto_sync", False):
+                if sync_mode == "auto" or (sync_mode != "reviewed" and cfg.get("subtitle_sync", "always_auto_sync", False)):
                     await MKVService.sync_sub_against_video(
                         video_path=video_path,
                         sub_to_sync=working_sub,

@@ -176,6 +176,54 @@ async def _embedded_dialogue(source: Path, folder: Path) -> list[Cue]:
     return []
 
 
+def save_aligned_subtitle(source: Path, original: Path, video: Path, offset: int) -> Path:
+    """Write a separate release-specific copy, preserving styling and cue text."""
+    content = SubtitleService.read_subtitle_safe(source)
+
+    def shifted_time(parts: tuple[str, ...]) -> int:
+        h, m, s, fraction = parts
+        return max(0, SubtitleService._time_to_ms(int(h), int(m), int(s), int(fraction.ljust(3, "0"))) + offset)
+
+    if source.suffix.lower() == ".srt":
+        def shift_pair(match: re.Match) -> str:
+            parts = match.groups()
+            return " --> ".join(SubtitleService._ms_to_srt_time(shifted_time(group))
+                                for group in (parts[:4], parts[4:]))
+        content, count = re.subn(r"(?m)^[ \t]*" + TIMING.pattern, shift_pair, content)
+    else:
+        ass_time = r"(\d+):(\d{2}):(\d{2})\.(\d{1,3})"
+        def shift_event(match: re.Match) -> str:
+            fields = match.groups()
+            times = []
+            for parts in (fields[1:5], fields[5:9]):
+                ms = shifted_time(parts)
+                h, rest = divmod((ms + 5) // 10, 360000)
+                m, rest = divmod(rest, 6000)
+                s, cs = divmod(rest, 100)
+                times.append(f"{h}:{m:02}:{s:02}.{cs:02}")
+            return fields[0] + ",".join(times)
+        content, count = re.subn(r"(?im)^(\s*(?:Dialogue|Comment):[^,\n]*,)\s*" + ass_time
+                                 + r",\s*" + ass_time, shift_event, content)
+    if not count:
+        raise ValueError("زمان‌بندی قابل تغییر پیدا نشد.")
+
+    encoder = AutomationService.release_encoder(video)
+    stem = re.sub(r"\.EBTV$", "", original.stem, flags=re.I)
+    stem = re.sub(rf"\.{re.escape(encoder)}$", "", stem, flags=re.I)
+    number = 1
+    while True:
+        variant = "" if number == 1 else f".{number}"
+        dest = original.with_name(f"{stem}{variant}.{encoder}.EBTV{source.suffix}")
+        try:
+            with dest.open("x", encoding="utf-8-sig") as out:
+                out.write(content)
+            return dest
+        except FileExistsError:
+            if dest != original and SubtitleService.read_subtitle_safe(dest) == content:
+                return dest
+            number += 1
+
+
 def _timestamp(ms: int) -> str:
     return f"<code>{SubtitleService._ms_to_srt_time(ms).replace(',', '.')}</code>"
 
@@ -188,15 +236,19 @@ async def sample_report(
         offset: int = 0,
         preferred_video: Path | None = None,
         review_video: Path | None = None,
-) -> str:
+        english_sidecar: Path | None = None,
+) -> tuple[str, list[Cue], list[Cue]]:
     with TemporaryDirectory() as tmp:
         folder = Path(tmp)
-        persian = [(max(0, start + offset), end + offset, line)
+        persian = [(start + offset, end + offset, line)
                    for start, end, line in dialogue(fa, folder, "fa") if end + offset > 0]
         if not persian:
-            return "⚠️ دیالوگ فارسی قابل‌خواندن پیدا نشد. زیرنویس را دستی بررسی کنید."
+            return "⚠️ دیالوگ فارسی قابل‌خواندن پیدا نشد. زیرنویس را دستی بررسی کنید.", [], []
         reference = review_video
         english = await _embedded_dialogue(review_video, folder) if review_video else []
+        if not english and english_sidecar and english_sidecar.is_file():
+            english = dialogue(english_sidecar, folder, "en")
+            reference = english_sidecar
         if not english:
             english, reference = await _english_dialogue(base_dir, episode, videos, folder, preferred_video)
 
@@ -238,4 +290,4 @@ async def sample_report(
                 difference = f"  ·  <code>{abs(delta) / 1000:.3f}</code> ثانیه {direction}"
             block.append(f"{_timestamp(en_start)}{difference}\n{html.escape(en_line)}")
         lines.append("\n".join(block))
-    return "\n\n".join(lines)
+    return "\n\n".join(lines), persian[:10], english[:10]

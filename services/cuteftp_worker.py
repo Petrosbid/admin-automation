@@ -12,6 +12,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 
+from services.release_naming import matches_folder_resolution
 from core.config_loader import cfg
 from core.queue_manager import set_download_file_name
 
@@ -156,93 +157,6 @@ def _list_remote_files_for_alignment(ftp: FTP, remote_dir: str | None = None) ->
             return []
 
 
-def _list_remote_media_sibling_dirs(ftp: FTP, current_dir: str) -> list[str]:
-    """Find raw quality folders beside SoftSub/HardSub output folders."""
-    parent_dir = posixpath.dirname(current_dir.rstrip("/")) or "/"
-    current_name = posixpath.basename(current_dir.rstrip("/"))
-    raw_counterpart = re.sub(
-        r"(?i)[._\- ](?:softsub|hardsub)$",
-        "",
-        current_name,
-    ).strip(" ._-")
-
-    candidates: list[str] = []
-    try:
-        entries = ftp.mlsd(parent_dir)
-        for name, facts in entries:
-            if str((facts or {}).get("type", "")).casefold() != "dir":
-                continue
-            folder_name = posixpath.basename(str(name).rstrip("/"))
-            if folder_name:
-                candidates.append(folder_name)
-    except Exception:
-        # A number of FTP hosts disable MLSD. NLST may list both files and
-        # folders, so probe only media-looking candidates with CWD and always
-        # restore the original working directory before continuing the upload.
-        try:
-            original_dir = str(ftp.pwd() or current_dir).replace("\\", "/")
-            lines: list[str] = []
-            ftp.retrlines(f"NLST {parent_dir}", lines.append)
-            for line in lines:
-                folder_name = posixpath.basename(str(line).strip().rstrip("/"))
-                if not folder_name:
-                    continue
-                low = folder_name.casefold()
-                looks_like_quality = (
-                    folder_name.casefold() == raw_counterpart.casefold()
-                    or "fullhd" in low
-                    or "ebtv" in low
-                    or bool(re.search(r"(?i)(?:2160p|1080p|720p|480p)", folder_name))
-                )
-                if not looks_like_quality:
-                    continue
-                full_path = posixpath.join(parent_dir, folder_name).replace("\\", "/")
-                is_dir = False
-                try:
-                    ftp.cwd(full_path)
-                    is_dir = True
-                except Exception:
-                    is_dir = False
-                finally:
-                    try:
-                        ftp.cwd(original_dir)
-                    except Exception as restore_exc:
-                        raise RuntimeError(
-                            f"Could not restore FTP working directory to {original_dir}: {restore_exc}"
-                        ) from restore_exc
-                if is_dir:
-                    candidates.append(folder_name)
-        except Exception:
-            return []
-
-    ranked: list[tuple[int, str]] = []
-    for folder_name in candidates:
-        if not folder_name or folder_name.casefold() == current_name.casefold():
-            continue
-        low = folder_name.casefold()
-        if folder_name.casefold() == raw_counterpart.casefold():
-            ranked.append((0, folder_name))
-        elif (
-            "softsub" not in low
-            and "hardsub" not in low
-            and (
-                "fullhd" in low
-                or "ebtv" in low
-                or re.search(r"(?i)(?:2160p|1080p|720p|480p)", folder_name)
-            )
-        ):
-            ranked.append((1, folder_name))
-
-    ranked.sort(key=lambda item: (item[0], item[1].casefold()))
-    result: list[str] = []
-    for _, name in ranked:
-        if name not in result:
-            result.append(name)
-        if len(result) >= 10:
-            break
-    return [posixpath.join(parent_dir, name).replace("\\", "/") for name in result]
-
-
 def _season_from_remote_dir(remote_dir: str) -> int | None:
     for part in reversed([item for item in str(remote_dir or "").replace("\\", "/").split("/") if item]):
         match = re.fullmatch(r"(?i)s(?:eason[\s._\-]*)?(\d{1,2})", part)
@@ -370,7 +284,7 @@ def _auto_align_filename_with_server_siblings(ftp: FTP, local_file: Path) -> Pat
     """
     Correct the local upload name from the naming convention already used on the
     destination server. For SoftSub/HardSub output folders, also inspect their
-    raw EBTV/FullHD sibling quality folders, because the output folder is often
+    matching raw quality folder, because the output folder is often
     empty before its first upload.
     """
     import logging
@@ -387,8 +301,10 @@ def _auto_align_filename_with_server_siblings(ftp: FTP, local_file: Path) -> Pat
         return local_file
 
     candidate_dirs: list[str | None] = [None]  # Current working directory first.
-    if current_dir:
-        candidate_dirs.extend(_list_remote_media_sibling_dirs(ftp, current_dir))
+    folder_name = posixpath.basename(current_dir)
+    raw_folder = re.sub(r"(?i)[._\- ](?:softsub|hardsub)$", "", folder_name)
+    if raw_folder and raw_folder != folder_name:
+        candidate_dirs.append(posixpath.join(posixpath.dirname(current_dir), raw_folder))
 
     video_exts = {".mkv", ".mp4", ".avi", ".ts", ".mov", ".m4v", ".webm"}
     is_video = local_file.suffix.casefold() in video_exts
@@ -403,6 +319,8 @@ def _auto_align_filename_with_server_siblings(ftp: FTP, local_file: Path) -> Pat
             if is_video and remote_ext not in video_exts:
                 continue
             if not is_video and remote_ext != local_file.suffix.casefold():
+                continue
+            if not matches_folder_resolution(remote_name, folder_name):
                 continue
             identity = _extract_upload_episode_identity(remote_name, fallback_season)
             if not identity or identity[0] != current_season:

@@ -643,7 +643,7 @@ async def _smart_download_pipeline_job(
         if is_series and is_fullhd_source:
             if ep_tag and server_files_in_folder:
                 copied_fullhd_name = AutomationService.match_filename_from_server_siblings(
-                    server_files_in_folder, ep_tag, vid.suffix,
+                    server_files_in_folder, ep_tag, vid.suffix, dest_dir.name,
                 )
                 if copied_fullhd_name:
                     vid = _rename_downloaded_video(vid, copied_fullhd_name)
@@ -667,7 +667,7 @@ async def _smart_download_pipeline_job(
         copied_server_name = None
         if is_series and ep_tag and server_files_in_folder:
             copied_server_name = AutomationService.match_filename_from_server_siblings(
-                server_files_in_folder, ep_tag, vid.suffix,
+                server_files_in_folder, ep_tag, vid.suffix, dest_dir.name,
             )
 
         if copied_server_name:
@@ -698,14 +698,16 @@ async def _smart_download_pipeline_job(
                 automated_background=automated_background,
             )
         else:
-            suggested_std_name = await AutomationService.build_standard_raw_filename_for_folder(
-                video_path=vid,
-                folder_name=dest_dir.name,
-                series_or_movie_title=series_or_movie_title,
-                season_ep_tag=ep_tag,
-                is_series=is_series,
-                movie_quality=movie_quality,
-            )
+            suggested_std_name = vid.name
+            if not (automated_background and is_series):
+                suggested_std_name = await AutomationService.build_standard_raw_filename_for_folder(
+                    video_path=vid,
+                    folder_name=dest_dir.name,
+                    series_or_movie_title=series_or_movie_title,
+                    season_ep_tag=ep_tag,
+                    is_series=is_series,
+                    movie_quality=movie_quality,
+                )
             if automated_background:
                 vid = _rename_downloaded_video(vid, suggested_std_name)
                 new_videos[index] = vid

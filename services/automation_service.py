@@ -14,6 +14,7 @@ from services.downloader_service import DownloaderService
 from services.mkv_service import MKVService
 from services.handbrake_service import HandBrakeService
 from services.cuteftp_service import CuteFTPService
+from services.release_naming import matches_folder_resolution
 
 
 @dataclass
@@ -410,6 +411,24 @@ class AutomationService:
             flags=re.IGNORECASE,
         )
 
+    RELEASE_GROUPS = (
+        "PSA", "Pahe", "YIFY", "YTS", "CHORTLE", "Judas", "RARBG", "RMTeam", "Tigole", "GalaxyRG",
+        "NTb", "FLUX", "ETHEL", "Kitsune", "SuccessfulCrab", "RAWR", "TEPES",
+        "SYNCOPY", "EDITH", "FENiX", "NOSiViD", "PECULATE",
+    )
+
+    @classmethod
+    def release_encoder(cls, video: Path) -> str:
+        stem = cls.clean_stem_for_ebtv(video.stem)
+        for name in (stem, video.parent.name):
+            for group in cls.RELEASE_GROUPS:
+                if re.search(rf"(?<![a-z0-9]){group}(?![a-z0-9])", name, re.I):
+                    return group
+            match = re.match(r"^\[([a-z0-9]+)\]", name, re.I) or re.search(r"-([a-z][a-z0-9]*)$", name, re.I)
+            if match and match[1].casefold() not in {"dl", "rip", "ray", "ebtv", "fullhd", "hevc", "avc"}:
+                return match[1]
+        return "Synced"
+
     @classmethod
     async def build_movie_release_filename(
         cls, video_path: Path, folder_name: str, title: str, *,
@@ -442,11 +461,8 @@ class AutomationService:
             "DDP7.1", "DDP5.1", "DDP2.0", "DD5.1", "DD2.0", "AAC5.1", "AAC2.0",
             "EAC3", "AC3", "AAC", "TrueHD", "DTS", "6CH", "2CH",
         ) if has_tag(tag)), "")
-        encoder = next((tag for tag in (
-            "PSA", "Pahe", "YIFY", "YTS", "CHORTLE", "Judas", "RARBG", "RMTeam", "Tigole", "GalaxyRG",
-            "NTb", "FLUX", "ETHEL", "Kitsune", "SuccessfulCrab", "RAWR", "TEPES",
-            "SYNCOPY", "EDITH", "FENiX", "NOSiViD", "PECULATE",
-        ) if has_tag(tag) or (leading_group and leading_group[1].casefold() == tag.casefold())), "")
+        encoder = next((tag for tag in cls.RELEASE_GROUPS if has_tag(tag)
+                        or (leading_group and leading_group[1].casefold() == tag.casefold())), "")
         if not encoder and release:
             separator = r"[.-]" if stem != video_path.stem else "-"
             group = re.search(rf"(?<=[a-z0-9.]){separator}([a-z][a-z0-9]*)$", metadata, re.I)
@@ -531,6 +547,7 @@ class AutomationService:
         server_filenames: list[str],
         new_ep_tag: str,
         video_extension: str | None = None,
+        folder_name: str = "",
     ) -> str | None:
         if not server_filenames or not new_ep_tag:
             return None
@@ -542,6 +559,7 @@ class AutomationService:
             and "/" not in f and "\\" not in f
             and (not video_extension or Path(f).suffix.casefold() == video_extension.casefold())
             and cls.EPISODE_REGEX.search(f)
+            and matches_folder_resolution(f, folder_name)
         ]
         if not valid_siblings:
             return None
@@ -2175,6 +2193,7 @@ class AutomationService:
         auto_upload: bool = False,
         progress_callback: Callable[[str], None] = None,
         server_id: str | None = None,
+        timing_reviewed: bool = False,
     ) -> Path:
         ht.output_dir.mkdir(parents=True, exist_ok=True)
         if ht.mode == "hardsub_srt":
@@ -2215,7 +2234,7 @@ class AutomationService:
                 preset_json_path=ht.preset_file,
                 preset_name=ht.preset_name,
                 secondary_en_srt_path=secondary_en,
-                sync_mode="none",
+                sync_mode="reviewed" if timing_reviewed else "none",
                 sync_offset_ms=0,
                 target_resolution=ht.quality_tag,
                 progress_callback=progress_callback
