@@ -34,6 +34,7 @@ from core.queue_manager import queue_engine
 import services.monitor_service as monitor_mod
 import services.eztv_tracker_service as eztv_mod
 
+import bot.site_login as site_login_mod
 import bot.eztv_handlers as eztv_handlers_mod
 import bot.queue_handlers as queue_handlers_mod
 import bot.download_handlers as download_handlers_mod
@@ -57,7 +58,7 @@ RELOADABLE_MODULES_ORDER = [
     "services.handbrake_service",
     "services.cuteftp_worker",
     "services.cuteftp_service",
-    "services.scraper_service",
+    "services.uindex_service",
     "services.downloader_service",
     "services.automation_service",
     "services.subtitle_review",
@@ -98,6 +99,7 @@ def _attach_all_routers(dp: Dispatcher):
 
     for r in (
         system_router,
+        site_login_mod.router,
         queue_handlers_mod.router,
         download_handlers_mod.router,
         subtitle_handlers_mod.router,
@@ -108,6 +110,7 @@ def _attach_all_routers(dp: Dispatcher):
         r._parent_router = None
 
     dp.include_router(system_router)
+    dp.include_router(site_login_mod.router)
     dp.include_router(queue_handlers_mod.router)
     dp.include_router(download_handlers_mod.router)
     dp.include_router(subtitle_handlers_mod.router)
@@ -127,7 +130,7 @@ async def hot_reload_code(dp: Dispatcher, bot: Bot) -> tuple[bool, str]:
         if active_monitor is not None:
             active_monitor.stop()
         if hasattr(eztv_mod, "eztv_tracker_service"):
-            eztv_mod.eztv_tracker_service.stop()
+            await eztv_mod.eztv_tracker_service.stop()
 
         active_engine = queue_mod.queue_engine
 
@@ -235,7 +238,7 @@ async def main():
         if console_task and not console_task.done():
             console_task.cancel()
         monitor_mod.monitor_service.stop()
-        eztv_mod.eztv_tracker_service.stop()
+        await eztv_mod.eztv_tracker_service.stop()
         await asyncio.sleep(0.2)
         await bot.session.close()
         logging.info("Telegram session closed cleanly.")

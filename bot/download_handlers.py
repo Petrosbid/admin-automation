@@ -17,13 +17,14 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from core.config_loader import cfg
 from core.queue_manager import (
+    download_display_name,
     queue_engine,
     safe_throttled_edit_text,
     set_download_file_name,
     set_download_work_dir,
 )
-from services.scraper_service import ScraperService
 from services.downloader_service import DownloaderService
+from services.eztv_tracker_service import eztv_tracker_service
 from services.subtitle_service import SubtitleService
 from services.mkv_service import MKVService
 from services.monitor_service import monitor_service
@@ -32,8 +33,8 @@ from services.nyaa_release import AUDIO_MISMATCH, audio_matches, episode_and_met
 from services.automation_service import AutomationService
 from services.cuteftp_service import CuteFTPService
 from bot.keyboards import (
-    BROWSER_PAGE_SIZE, main_menu_kb, search_categories_kb,
-    search_sites_kb, search_results_kb, download_folder_tree_browser_kb,
+    BROWSER_PAGE_SIZE, main_menu_kb,
+    download_folder_tree_browser_kb,
     extract_sub_entry_kb, local_extract_browser_kb
 )
 
@@ -46,7 +47,6 @@ _ACTIVE_FULLHD_BATCH_MONITORS: set[asyncio.Task] = set()
 
 
 class DownloadStates(StatesGroup):
-    waiting_search_query = State()
     waiting_direct_link = State()
     browsing_download_folder = State()
     waiting_new_dl_subfolder_name = State()
@@ -435,6 +435,7 @@ async def _smart_download_pipeline_job(
     automated_background: bool = False,
     expected_episode_tag: str | None = None,
     anime_show: dict | None = None,
+    telegram_file_id: str | None = None,
 ) -> list[Path]:
     """دانلود ایزوله، اکسترکت و اجرای پس‌پردازش فقط روی خروجی همین تسک."""
     dest_dir = Path(dest_dir).resolve()
@@ -447,11 +448,14 @@ async def _smart_download_pipeline_job(
     new_videos: list[Path] = []
 
     try:
-        await DownloaderService.download(
-            target_link,
-            staging_dir,
-            progress_callback=progress_callback,
-        )
+        if telegram_file_id:
+            await bot.download(telegram_file_id, destination=staging_dir / Path(target_link).name)
+        else:
+            await DownloaderService.download(
+                target_link,
+                staging_dir,
+                progress_callback=progress_callback,
+            )
 
         staged_files = [
             p.resolve()
@@ -548,6 +552,8 @@ async def _smart_download_pipeline_job(
                 try:
                     if target_video.stat().st_size == source_video.stat().st_size:
                         logging.info("Duplicate download skipped: %s", target_video)
+                        if not automated_background:
+                            eztv_tracker_service.record_manual_video(target_video)
                         continue
                 except OSError:
                     pass
@@ -557,6 +563,8 @@ async def _smart_download_pipeline_job(
 
             shutil.move(str(source_video), str(target_video))
             new_videos.append(target_video.resolve())
+            if not automated_background:
+                eztv_tracker_service.record_manual_video(target_video)
             try:
                 quality_folder = dest_dir.name
                 is_quality_folder = bool(
@@ -1749,7 +1757,7 @@ async def _render_download_folder_browser(
         await target_msg_or_call.answer(text[:4000], reply_markup=kb, parse_mode="Markdown")
 
 
-async def _enqueue_batch_downloads(bot: Bot, chat_id: int, targets: list[str], dest_dir: Path) -> list[str]:
+async def _enqueue_batch_downloads(bot: Bot, chat_id: int, targets: list[str], dest_dir: Path, telegram_file_id: str | None = None) -> list[str]:
     task_ids = []
     total = len(targets)
     for idx, t_link in enumerate(targets, start=1):
@@ -1761,80 +1769,13 @@ async def _enqueue_batch_downloads(bot: Bot, chat_id: int, targets: list[str], d
             bot,
             chat_id,
             t_link,
-            dest_dir
+            dest_dir,
+            telegram_file_id=telegram_file_id,
+            download_name=t_link if telegram_file_id else "",
         )
+        task.manual_eztv_key = eztv_tracker_service.manual_release_key(download_display_name(task), dest_dir)
         task_ids.append(task.task_id)
     return task_ids
-
-
-# ==================== ۱. جستجو و دانلود از ۹ سایت ====================
-@router.callback_query(F.data == "menu:search")
-async def cb_search_menu(call: CallbackQuery):
-    await call.message.edit_text("🔍 دسته‌بندی سایت مورد نظر را انتخاب کنید:", reply_markup=search_categories_kb())
-
-
-@router.callback_query(F.data.startswith("scat:"))
-async def cb_search_cat(call: CallbackQuery):
-    cat = call.data.split(":")[1]
-    await call.message.edit_text("🌐 سایت مورد نظر برای جستجو را انتخاب کنید:", reply_markup=search_sites_kb(cat))
-
-
-@router.callback_query(F.data.startswith("ssite:"))
-async def cb_select_site(call: CallbackQuery, state: FSMContext):
-    site_key = call.data.split(":")[1]
-    await state.update_data(selected_site=site_key)
-    await state.set_state(DownloadStates.waiting_search_query)
-    await call.message.edit_text(f"✏️ نام فیلم، سریال یا انیمه را برای جستجو در `{site_key}` ارسال کنید:", parse_mode="Markdown")
-
-
-@router.message(DownloadStates.waiting_search_query)
-async def handle_search_query(message: Message, state: FSMContext):
-    data = await state.get_data()
-    site_key = data["selected_site"]
-    wait_msg = await message.answer("⏳ در حال جستجو...")
-
-    try:
-        results = await ScraperService.search(site_key, message.text.strip())
-        if not results:
-            return await wait_msg.edit_text("❌ نتیجه‌ای یافت نشد.", reply_markup=main_menu_kb())
-
-        await state.update_data(search_results=results)
-        res_lines = "\n".join([f"`[{i+1}]` `{r['title']}`" for i, r in enumerate(results[:15])])
-        await wait_msg.edit_text(
-            f"✅ نتایج یافت شده برای `{message.text}`:\n\n{res_lines}\n\nروی گزینه دلخواه کلیک کنید تا دانلود شود:",
-            reply_markup=search_results_kb(results),
-            parse_mode="Markdown"
-        )
-    except Exception as e:
-        await wait_msg.edit_text(f"❌ خطا در جستجو:\n`{e}`", reply_markup=main_menu_kb(), parse_mode="Markdown")
-
-
-@router.callback_query(F.data.startswith("sres:"))
-async def cb_click_search_result(call: CallbackQuery, state: FSMContext):
-    idx = int(call.data.split(":")[1])
-    data = await state.get_data()
-    results = data.get("search_results", [])
-    if idx >= len(results):
-        return await call.answer("⚠️ نتیجه منقضی شده است، دوباره جستجو کنید.", show_alert=True)
-
-    chosen = results[idx]
-
-    if chosen.get("type") == "page":
-        await call.message.edit_text("⏳ در حال استخراج لینک‌های Mega و Google Drive از داخل صفحه...")
-        sub_links = await ScraperService.extract_links_from_page(chosen["target"])
-        if not sub_links:
-            return await call.message.edit_text("❌ لینک مستقیمی در صفحه پیدا نشد.", reply_markup=main_menu_kb())
-        for sl in sub_links:
-            sl["type"] = "direct"
-        await state.update_data(search_results=sub_links)
-        return await call.message.edit_text(
-            "🔗 لینک‌های استخراج شده از صفحه (برای شروع دانلود کلیک کنید):",
-            reply_markup=search_results_kb(sub_links)
-        )
-
-    await state.update_data(pending_direct_targets=[chosen["target"]])
-    workspace = Path(cfg.get("paths", "workspace_dir")).resolve()
-    await _render_download_folder_browser(call, state, workspace, page=0)
 
 
 # ==================== ۲. دانلود لینک مستقیم / تورنت / مگا / گوگل درایو ====================
@@ -1915,7 +1856,7 @@ async def cb_dlnav_select_here(call: CallbackQuery, state: FSMContext):
     if not targets and data.get("pending_direct_target"):
         targets = [data["pending_direct_target"]]
 
-    task_ids = await _enqueue_batch_downloads(call.bot, call.message.chat.id, targets, chosen_dir)
+    task_ids = await _enqueue_batch_downloads(call.bot, call.message.chat.id, targets, chosen_dir, data.get("telegram_video_id"))
     await state.clear()
 
     ids_str = ", ".join([f"`{tid}`" for tid in task_ids])
@@ -2566,7 +2507,7 @@ async def cb_link_candidate_selected(call: CallbackQuery, state: FSMContext):
             )
             # مرورگر در ریشه فصل باز می‌شود؛ کیفیت دانلود را کاربر انتخاب می‌کند.
             await state.update_data(
-                pending_direct_targets=list(info.get("targets", [])),
+                pending_direct_targets=list(info.get("targets", [])), telegram_video_id=None,
                 dl_smart_series_title=candidate.get("name", chosen_dir.parent.name),
                 dl_smart_season=chosen_dir.name,
                 dl_smart_season_dir=str(chosen_dir),
@@ -2583,7 +2524,7 @@ async def cb_link_candidate_selected(call: CallbackQuery, state: FSMContext):
         # اگر شماره فصل از لینک قابل تشخیص نبود و سرور هم فصلی را پیشنهاد نکرد،
         # کاربر باید از داخل پوشه سریال، فصل مناسب را انتخاب کند.
         await state.update_data(
-            pending_direct_targets=list(info.get("targets", [])),
+            pending_direct_targets=list(info.get("targets", [])), telegram_video_id=None,
             dl_smart_series_title=candidate.get("name", chosen_dir.name),
         )
         PENDING_LINK_ACTIONS.pop(token, None)
@@ -2645,7 +2586,7 @@ async def cb_link_manual_destination(call: CallbackQuery, state: FSMContext):
     if not info:
         return await call.answer("این درخواست منقضی شده است.", show_alert=True)
 
-    await state.update_data(pending_direct_targets=list(info.get("targets", [])))
+    await state.update_data(pending_direct_targets=list(info.get("targets", [])), telegram_video_id=None)
     workspace = Path(cfg.get("paths", "workspace_dir")).resolve()
     await _render_download_folder_browser(call, state, workspace, page=0)
 
@@ -2655,6 +2596,21 @@ async def cb_link_cancel(call: CallbackQuery):
     token = call.data.split(":")[2]
     PENDING_LINK_ACTIONS.pop(token, None)
     await call.message.edit_text("⏭ عملیات لینک لغو شد.", reply_markup=main_menu_kb())
+
+
+@router.message(StateFilter(None), F.video | F.document.file_name.regexp(r"(?i)\.(?:mkv|mp4|avi|mov|wmv|m4v|ts|webm)$"))
+async def receive_manual_video(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    media = message.video or message.document
+    filename = Path(media.file_name or "").name
+    if (not filename or re.search(r'[<>:"/\\|?*\x00-\x1f]', filename)
+            or Path(filename).is_reserved() or Path(filename).suffix.lower() not in DownloaderService.VIDEO_EXTENSIONS):
+        await message.answer("ویدئو را با نام فایل اصلی و پسوند ویدئو بفرستید تا قسمت و کیفیت قابل شناسایی باشد.")
+        return
+    await state.update_data(pending_direct_targets=[filename], telegram_video_id=media.file_id)
+    workspace = Path(cfg.get("paths", "workspace_dir")).resolve()
+    await _render_download_folder_browser(message, state, workspace, page=0)
 
 
 @router.message(StateFilter(None), F.document.file_name.regexp(r"(?i)\.torrent$"))
@@ -2667,7 +2623,7 @@ async def receive_download_torrent(message: Message, state: FSMContext):
         t_path = temp_dir / message.document.file_name
         await message.bot.download(message.document, destination=t_path)
 
-        await state.update_data(pending_direct_targets=[str(t_path.resolve())])
+        await state.update_data(pending_direct_targets=[str(t_path.resolve())], telegram_video_id=None)
         workspace = Path(cfg.get("paths", "workspace_dir")).resolve()
         await _render_download_folder_browser(message, state, workspace, page=0)
 

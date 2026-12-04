@@ -6,9 +6,37 @@ import threading
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from core.config_loader import cfg
+
+
+async def series_index_lines(targets: set[tuple[str, str]], limit: int) -> list[str]:
+    from services.cuteftp_service import CuteFTPService
+
+    lines = []
+    for category in sorted({category for category, _ in targets}):
+        try:
+            listings = await CuteFTPService.inspect_remote_dir_all(f"/English/{category}")
+        except Exception:
+            logging.exception("Could not inspect index folders for %s", category)
+            continue
+        urls_by_title: dict[str, str] = {}
+        wanted = {title for group, title in targets if group == category}
+        for listing in listings:
+            base = listing.get("public_url")
+            if not listing.get("exists") or not base:
+                continue
+            for title in wanted.intersection(listing.get("dirs") or []):
+                urls_by_title.setdefault(title, base.rstrip("/") + "/" + quote(title, safe="") + "/")
+        for title, url in sorted(urls_by_title.items(), key=lambda pair: pair[0].casefold()):
+            lines.append(f'• <a href="{html.escape(url, quote=True)}">{html.escape(title)}</a>')
+            if len(lines) == limit:
+                break
+        if len(lines) == limit:
+            break
+    return ["", "🔗 <b>ایندکس سریال‌ها و انیمه‌ها</b>", *lines] if lines else []
 
 
 class DailyActivityService:
@@ -140,7 +168,7 @@ class DailyActivityService:
         return events
 
     @classmethod
-    def build_report(cls, report_date: date | str | None = None) -> str:
+    async def build_report(cls, report_date: date | str | None = None) -> str:
         if report_date is None:
             target_day = datetime.now(cls.timezone()).date()
         elif isinstance(report_date, date):
@@ -189,144 +217,51 @@ class DailyActivityService:
                 quality += "-x265"
             return quality
 
-        def grouped_media(items: list[dict[str, Any]], with_quality: bool) -> dict[tuple[str, str], set[str]]:
-            grouped: dict[tuple[str, str], set[str]] = {}
-            for item in items:
-                key = media_key(item)
-                grouped.setdefault(key, set())
-                if with_quality:
-                    quality = quality_label(item)
-                    if quality:
-                        grouped[key].add(quality)
-            return grouped
-
-        lines = [
-            f"📊 <b>گزارش روزانه — {target_day.isoformat()}</b>",
-            f"🕘 منطقه زمانی: <code>{esc(str(cls.timezone()))}</code>",
-            "",
-        ]
-        section_count = 0
-
-        qualities = [item for item in events if item.get("event") == "quality_added"]
-        quality_groups = grouped_media(qualities, with_quality=True)
-        if quality_groups:
-            section_count += 1
-            lines.append(f"🎞 <b>کیفیت‌های اضافه‌شده ({sum(len(v) for v in quality_groups.values())})</b>")
-            for (title, episode), names in sorted(
-                quality_groups.items(), key=lambda pair: (pair[0][0].casefold(), pair[0][1])
-            )[:45]:
-                quality_text = "، ".join(sorted(names, key=str.casefold)) or "کیفیت نامشخص"
-                lines.append(
-                    f"• {esc(title)} — <code>{esc(episode)}</code>: <b>{esc(quality_text)}</b>"
-                )
-            lines.append("")
-
-        for event_name, label, emoji in (
-            ("softsub_created", "سافت‌ساب‌شده", "🎬"),
-            ("hardsub_created", "هاردساب‌شده", "🔥"),
-        ):
-            selected = [item for item in events if item.get("event") == event_name]
-            groups = grouped_media(selected, with_quality=True)
-            if groups:
-                section_count += 1
-                lines.append(f"{emoji} <b>{label} ({len(groups)})</b>")
-                for (title, episode), names in sorted(
-                    groups.items(), key=lambda pair: (pair[0][0].casefold(), pair[0][1])
-                )[:45]:
-                    suffix = f" — {', '.join(sorted(names, key=str.casefold))}" if names else ""
-                    entry = f"• {esc(title)} — <code>{esc(episode)}</code>"
-                    if suffix:
-                        entry += esc(suffix)
-                    lines.append(entry)
-                lines.append("")
-
-        folder_events = [
-            item for item in events
-            if item.get("event") == "automation_folder_mirrored"
-        ]
-        folder_groups: dict[tuple[str, str], set[str]] = {}
-        folder_counts: dict[tuple[str, str], int] = {}
-        for item in folder_events:
-            title = str(item.get("media_title") or "Media").strip()
-            season = str(item.get("season") or "فصل").strip()
-            key = (title, season)
-            folder_groups.setdefault(key, set())
-            folder_groups[key].update(
-                str(name).strip()
-                for name in (item.get("folders") or [])
-                if str(name).strip()
-            )
-            folder_counts[key] = max(
-                folder_counts.get(key, 0),
-                int(item.get("folder_count") or 0),
-            )
-
-        if folder_groups:
-            section_count += 1
-            lines.append(f"📁 <b>پوشه‌های اتوماسیون‌شده ({len(folder_groups)})</b>")
-            for (title, season), names in sorted(
-                folder_groups.items(), key=lambda pair: (pair[0][0].casefold(), pair[0][1])
-            )[:35]:
-                details = "، ".join(sorted(names, key=str.casefold))
-                if not details:
-                    details = f"{folder_counts.get((title, season), 0)} پوشه"
-                lines.append(
-                    f"• {esc(title)} — <code>{esc(season)}</code>: {esc(details)}"
-                )
-            lines.append("")
-
-        # Resolve public series/anime index URLs from the configured FTP servers.
-        # URLs are omitted when a server has no public base URL configured.
-        index_targets: set[tuple[str, str]] = set()
+        labels = {
+            "quality_added": "کیفیت جدید",
+            "softsub_created": "سافت‌ساب",
+            "hardsub_created": "هاردساب",
+        }
+        media: dict[tuple[str, str], dict[str, set[str]]] = {}
+        folders: set[tuple[str, str]] = set()
+        targets: set[tuple[str, str]] = set()
         for item in events:
-            category = str(item.get("category") or "").strip().casefold()
+            event = item.get("event")
+            if event in labels:
+                qualities = media.setdefault(media_key(item), {}).setdefault(event, set())
+                quality = quality_label(item)
+                if quality:
+                    qualities.add(quality)
             title = str(item.get("media_title") or "").strip()
-            if title and category in ("series", "anime"):
-                canonical_category = "Anime" if category == "anime" else "Series"
-                index_targets.add((canonical_category, title))
+            if event == "automation_folder_mirrored":
+                folders.add((title, str(item.get("season") or "").strip()))
+            category = str(item.get("category") or "").strip().title()
+            if title and category in ("Series", "Anime"):
+                targets.add((category, str(item.get("folder_title") or title)))
 
-        index_lines: list[str] = []
-        seen_index_urls: set[str] = set()
-        if index_targets:
-            try:
-                from services.cuteftp_service import CuteFTPService
+        lines = [f"📊 <b>گزارش روزانه</b>  ·  <code>{target_day.isoformat()}</code>"]
+        if media:
+            lines.extend(["", f"🎬 <b>فیلم‌ها و قسمت‌های به‌روز‌شده ({len(media)})</b>"])
+            for (title, episode), changes in sorted(media.items())[:45]:
+                lines.append(f"• <b>{esc(title)}</b>  ·  <code>{esc(episode)}</code>")
+                details = []
+                for event, label in labels.items():
+                    if event in changes:
+                        names = "، ".join(sorted(changes[event], key=str.casefold))
+                        details.append(f"{label} {esc(names)}" if names else label)
+                lines.append("   " + "  |  ".join(details))
+            if len(media) > 45:
+                lines.append(f"و {len(media) - 45} مورد دیگر")
 
-                servers = CuteFTPService.get_servers()
-                for category, title in sorted(
-                    index_targets,
-                    key=lambda value: (value[0].casefold(), value[1].casefold()),
-                ):
-                    remote_path = f"/English/{category}/{title}"
-                    for server in servers:
-                        url = CuteFTPService.build_public_url(server, remote_path)
-                        if not url:
-                            continue
-                        directory_url = url.rstrip("/") + "/"
-                        if directory_url in seen_index_urls:
-                            continue
-                        seen_index_urls.add(directory_url)
-                        server_name = esc(server.get("name") or server.get("id") or "سرور")
-                        index_lines.append(
-                            f"• <b>{esc(title)}</b> — "
-                            f'<a href="{html.escape(directory_url, quote=True)}">📂 باز کردن ایندکس ({server_name})</a>'
-                        )
-                        if len(index_lines) >= 24:
-                            break
-                    if len(index_lines) >= 24:
-                        break
-            except Exception:
-                logging.exception("Could not build public series index links for daily report")
+        if folders:
+            lines.extend(["", f"📁 <b>پوشه‌های همگام‌شده ({len(folders)})</b>"])
+            for title, season in sorted(folders)[:35]:
+                lines.append(f"• {esc(title)}" + (f"  ·  <code>{esc(season)}</code>" if season else ""))
+            if len(folders) > 35:
+                lines.append(f"و {len(folders) - 35} مورد دیگر")
 
-        if index_lines:
-            section_count += 1
-            lines.extend([
-                "🔗 <b>ایندکس پوشه سریال‌ها و انیمه‌ها</b>",
-                *index_lines,
-                "",
-            ])
-
-        if not section_count:
-            lines.append("امروز کیفیت، سافت‌ساب، هاردساب یا پوشه اتوماسیون‌شده‌ای ثبت نشده است.")
-
-        # Keep the daily report short and free of raw filenames, queue errors and monitor diagnostics.
+        index_lines = await series_index_lines(targets, limit=24)
+        lines.extend(index_lines)
+        if not (media or folders or index_lines):
+            lines.extend(["", "برای این روز فعالیت قابل‌نمایشی ثبت نشده است."])
         return "\n".join(lines)

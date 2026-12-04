@@ -288,7 +288,7 @@ async def _prompt_title(target: Message, state: FSMContext, edit: bool):
         f"✏️ عنوان فعلی: <code>{html.escape(current)}</code>\n"
         "عنوان جدید را ارسال کنید. برای حفظ عنوان فعلی، - بفرستید."
         if edit else
-        "نام سریال یا انیمه را مطابق نام انتشار در EZTV یا Nyaa بفرستید."
+        "نام سریال یا انیمه را مطابق نام انتشار در EZTV، UIndex یا Nyaa بفرستید."
     )
     await state.set_state(EztvEditStates.title)
     await target.answer(prompt, parse_mode="HTML", reply_markup=_cancel_keyboard())
@@ -874,7 +874,8 @@ async def cmd_eztv_status(message: Message):
         f"وضعیت سرویس: {'✅ فعال' if config.get('enabled', True) else '⏸ غیرفعال'}",
         f"EZTV: <code>{html.escape(str(config.get('feed_url') or 'https://myrss.org/eztv'))}</code>",
         f"Nyaa: <code>{html.escape(str(config.get('nyaa_feed_url') or DEFAULT_FEED_URL))}</code>",
-        f"فاصله بررسی: <code>{int(config.get('poll_interval_seconds', 300) or 300)}</code> ثانیه",
+        "UIndex: صفحه سریال‌ها هر ۱۰ دقیقه از طریق V2Ray بررسی می‌شود.",
+        f"فاصله بررسی RSS: <code>{int(config.get('poll_interval_seconds', 300) or 300)}</code> ثانیه",
         f"گزارش روزانه: <code>{html.escape(str(config.get('daily_report_time', '09:00')))}</code>",
         "",
     ]
@@ -898,21 +899,48 @@ async def cmd_eztv_status(message: Message):
 async def cmd_eztv_check(message: Message):
     if not _is_admin(message):
         return
-    wait = await message.answer("🔎 در حال بررسی RSS، فایل‌های Workspace و سرورهای مقصد...")
+    wait = await message.answer("🔎 در حال بررسی UIndex، فیدهای RSS، فایل‌های Workspace و سرورهای مقصد...")
     try:
-        result = await eztv_tracker_service.poll_once(message.bot, send_summary=True)
+        result = await eztv_tracker_service.poll_once(message.bot, send_summary=True, force_uindex=True)
+        feed_errors = result.get("feed_errors", {})
+        if "UIndex" in feed_errors:
+            uindex_line = f"خطای UIndex: <code>{html.escape(feed_errors['UIndex'][:500])}</code>"
+        elif result["uindex_pending"]:
+            uindex_line = "UIndex در انتظار تأیید Cloudflare است."
+        else:
+            uindex_line = f"انتشارهای خوانده‌شده از UIndex: {result['uindex_count']}"
+        if not result["shows"]:
+            await wait.edit_text(
+                f"{uindex_line}\nفهرست پیگیری RSS خالی است. در مدیریت RSS روی «افزودن سریال» بزنید "
+                "و نام، فصل، قسمت و کیفیت موردنظر را ثبت کنید.",
+                parse_mode="HTML",
+            )
+            return
         queued = result.get("queued", [])
         completed = result.get("completed_updates", [])
-        feed_errors = result.get("feed_errors", {})
         lines = [
-            "⚠️ بررسی RSS با خطا مواجه شد." if feed_errors else "✅ بررسی فوری تمام شد.",
+            "⚠️ بررسی فوری با خطا مواجه شد." if feed_errors else "✅ بررسی فوری تمام شد.",
+            uindex_line,
             f"عنوان‌های تنظیم‌شده: <code>{result.get('shows', 0)}</code>",
             f"دانلودهای جدید به صف: <code>{len(queued)}</code>",
             f"موارد موجود در Workspace: <code>{len(result.get('already_local', []))}</code>",
             f"موارد موجود روی سرور مقصد: <code>{len(result.get('already_remote', []))}</code>",
             f"نتایج نهایی جدید: <code>{len(completed)}</code>",
         ]
-        lines.extend(f"{source}: <code>{html.escape(error[:500])}</code>" for source, error in feed_errors.items())
+        counts = result["feed_counts"]
+        if "Series" in counts:
+            stats = result["series_stats"]
+            lines.extend([
+                f"انتشارهای سریال از EZTV و UIndex: {counts['Series']}",
+                f"تطبیق نام با سریال‌های پیگیری‌شده: {stats['title']}",
+                f"با فصل، قسمت و لینک مناسب: {stats['eligible']}",
+                f"با کیفیت درخواستی: {stats['quality']}",
+                f"درخواست‌های منطبق که دوباره وارد صف نشدند: {stats['skipped_queue']}",
+            ])
+        if "Anime" in counts:
+            lines.append(f"انتشارهای خوانده‌شده از Nyaa: {counts['Anime']}")
+        lines.extend(f"{source}: <code>{html.escape(error[:500])}</code>"
+                     for source, error in feed_errors.items() if source != "UIndex")
         await wait.edit_text(
             "\n".join(lines),
             parse_mode="HTML",
@@ -954,7 +982,7 @@ async def cmd_daily_activity_report(message: Message):
         return
     wait = await message.answer("📊 در حال جمع‌آوری گزارش جامع عملکرد امروز...")
     try:
-        report = DailyActivityService.build_report()
+        report = await DailyActivityService.build_report()
         chunks = _split_html_lines(report)
         await wait.edit_text(chunks[0], parse_mode="HTML", disable_web_page_preview=True)
         for chunk in chunks[1:]:

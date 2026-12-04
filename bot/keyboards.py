@@ -7,7 +7,6 @@ from aiogram.types import (
 )
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-from services.scraper_service import ScraperService
 from services.handbrake_service import HandBrakeService
 from services.cuteftp_service import CuteFTPService
 
@@ -73,10 +72,6 @@ def main_menu_kb() -> InlineKeyboardMarkup:
 
     # دریافت محتوا
     builder.row(
-        InlineKeyboardButton(
-            text="🔎 جستجو",
-            callback_data="menu:search"
-        ),
         InlineKeyboardButton(
             text="⬇️ دانلود لینک / تورنت",
             callback_data="menu:direct_dl"
@@ -723,89 +718,6 @@ def cuteftp_destination_kb(active_gui_path: str = "/") -> InlineKeyboardMarkup:
             callback_data="menu:file_mgr"
         )
     )
-    return builder.as_markup()
-
-
-def search_categories_kb() -> InlineKeyboardMarkup:
-    builder = InlineKeyboardBuilder()
-
-    builder.row(
-        InlineKeyboardButton(
-            text="🎌 سایت‌های انیمه",
-            callback_data="scat:anime"
-        )
-    )
-
-    builder.row(
-        InlineKeyboardButton(
-            text="🎬 سایت‌های فیلم و سریال",
-            callback_data="scat:general"
-        )
-    )
-
-    builder.row(
-        InlineKeyboardButton(
-            text="🇰🇷 سایت‌های کره‌ای",
-            callback_data="scat:korean"
-        )
-    )
-
-    builder.row(
-        InlineKeyboardButton(
-            text="🔙 بازگشت",
-            callback_data="menu:home"
-        )
-    )
-
-    return builder.as_markup()
-
-
-def search_sites_kb(category: str) -> InlineKeyboardMarkup:
-    builder = InlineKeyboardBuilder()
-
-    sites = ScraperService.SITE_CATEGORIES.get(category, {})
-
-    for key, title in sites.items():
-        builder.row(
-            InlineKeyboardButton(
-                text=title[:60],
-                callback_data=f"ssite:{key}"
-            )
-        )
-
-    builder.row(
-        InlineKeyboardButton(
-            text="🔙 بازگشت",
-            callback_data="menu:search"
-        )
-    )
-
-    return builder.as_markup()
-
-
-def search_results_kb(
-    results: list[dict]
-) -> InlineKeyboardMarkup:
-    builder = InlineKeyboardBuilder()
-
-    for idx, item in enumerate(results):
-        icon = "🧲" if item.get("type") == "magnet" else "📄"
-        title = str(item.get("title", "بدون عنوان"))
-
-        builder.row(
-            InlineKeyboardButton(
-                text=f"{icon} [{idx+1}] {smart_middle_truncate(title, 38)}",
-                callback_data=f"sres:{idx}"
-            )
-        )
-
-    builder.row(
-        InlineKeyboardButton(
-            text="🔙 منوی اصلی",
-            callback_data="menu:home"
-        )
-    )
-
     return builder.as_markup()
 
 

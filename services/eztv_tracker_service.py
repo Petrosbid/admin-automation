@@ -1,5 +1,6 @@
 import asyncio
 import email.utils
+import hashlib
 import html
 import json
 import logging
@@ -15,12 +16,15 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import aiohttp
 
 from core.config_loader import cfg
-from core.proxy_manager import ProxyManager
 from core.queue_manager import download_display_name, queue_engine
 from services.automation_service import AutomationService
 from services.cuteftp_service import CuteFTPService
+from services.daily_activity_service import series_index_lines
 from services.downloader_service import DownloaderService
 from services.nyaa_release import AUDIO_MISMATCH, DEFAULT_FEED_URL, episode_and_metadata, release_priority
+
+
+from services.uindex_service import UIndexMonitor
 
 
 class EZTVTrackerService:
@@ -45,6 +49,7 @@ class EZTVTrackerService:
     def __init__(self):
         self._task: asyncio.Task | None = None
         self._running = False
+        self.uindex = UIndexMonitor()
         self._poll_lock = asyncio.Lock()
         self._last_error_notice = 0.0
         self._last_cycle_message = 0.0
@@ -360,7 +365,20 @@ class EZTVTrackerService:
 
     @classmethod
     def _parse_feed(cls, xml_text: str) -> list[dict[str, Any]]:
-        root = ET.fromstring(xml_text)
+        try:
+            root = ET.fromstring(xml_text)
+        except ET.ParseError:
+            # Some feeds publish literal ampersands in titles and magnet URLs.
+            cleaned = re.sub(r"[^\x09\x0a\x0d\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]", "", xml_text)
+            cleaned = re.sub(
+                r"<!\[CDATA\[.*?\]\]>|<!--.*?-->|<\?.*?\?>|&(?![\w:.-]+;|#\d+;|#x[\da-fA-F]+;)",
+                lambda match: "&amp;" if match[0] == "&" else match[0],
+                cleaned,
+                flags=re.DOTALL,
+            )
+            if cleaned == xml_text:
+                raise
+            root = ET.fromstring(cleaned)
         if cls._local_tag(root.tag) not in {"rss", "feed", "rdf"}:
             raise ET.ParseError("Expected an RSS or Atom feed")
         entries = [
@@ -454,18 +472,17 @@ class EZTVTrackerService:
             "User-Agent": "Mozilla/5.0 (compatible; AdminAutomationRSS/1.0)",
             "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*",
         }
-        connector = ProxyManager.get_aiohttp_connector()
         async with aiohttp.ClientSession(
             timeout=timeout,
             headers=headers,
-            connector=connector,
+            trust_env=False,
         ) as session:
             async with session.get(feed_url) as response:
                 response.raise_for_status()
                 body = await response.text(errors="replace")
         return self._parse_feed(body)
 
-    def _show_releases(self, show: dict[str, Any], releases: list[dict[str, Any]], first_episode: int):
+    def _show_releases(self, show: dict[str, Any], releases: list[dict[str, Any]], first_episode: int, stats=None):
         matches = []
         for release in releases:
             title = release["title"]
@@ -479,15 +496,26 @@ class EZTVTrackerService:
                 if priority is None:
                     continue
             else:
+                if not self._matches_show(title, show):
+                    continue
+                if stats is not None:
+                    stats["title"] += 1
                 parsed = self._release_episode(title)
-                if not parsed or parsed[0] != show["season"] or not self._matches_show(title, show):
+                if not parsed or parsed[0] != show["season"]:
                     continue
                 episode = parsed[1]
                 metadata = title
             if episode < first_episode or not DownloaderService.is_torrent_target(release["link"]):
                 continue
+            if stats is not None:
+                stats["eligible"] += 1
             qualities = [quality for quality in show["qualities"] if self._quality_matches(metadata, quality)]
             if qualities:
+                if stats is not None:
+                    stats["quality"] += 1
+                if show["category"] == "Series" and "fullhd_h264" in qualities:
+                    seeds = release.get("seeders")
+                    priority = (0, seeds is not None, seeds or 0)
                 matches.append((priority, release, episode, qualities))
 
         matches.sort(key=lambda match: match[0], reverse=True)
@@ -495,10 +523,14 @@ class EZTVTrackerService:
 
     @classmethod
     def _matches_show(cls, release_title: str, show: dict[str, Any]) -> bool:
-        normalized_title = re.sub(r"[^a-z0-9]+", " ", release_title.casefold()).strip()
+        def normalize(value: str) -> str:
+            value = value.casefold().replace("'", "").replace("’", "")
+            return re.sub(r"[^a-z0-9]+", " ", value).strip()
+
+        normalized_title = normalize(release_title)
         candidates = [show["title"], *show.get("aliases", [])]
         for candidate in candidates:
-            normalized_candidate = re.sub(r"[^a-z0-9]+", " ", candidate.casefold()).strip()
+            normalized_candidate = normalize(candidate)
             if normalized_candidate and re.search(
                 r"(?<![a-z0-9])" + re.escape(normalized_candidate) + r"(?![a-z0-9])",
                 normalized_title,
@@ -544,14 +576,15 @@ class EZTVTrackerService:
         item.setdefault("config_next_episode", configured_episode)
         return max(1, current)
 
-    def _show_folder(self, show: dict[str, Any], episode: int) -> Path:
+    def _show_folder_name(self, show: dict[str, Any]) -> str:
         safe_title = re.sub(r'[<>:"/\\|?*]', "", show["title"]).strip().rstrip(". ")
-        if not safe_title:
-            safe_title = self._slug(show["title"]) or "Series"
+        return safe_title or self._slug(show["title"]) or "Series"
+
+    def _show_folder(self, show: dict[str, Any], episode: int) -> Path:
         return (
             self._workspace()
             / show["category"]
-            / safe_title
+            / self._show_folder_name(show)
             / f"S{show['season']:02d}"
         ).resolve()
 
@@ -802,6 +835,40 @@ class EZTVTrackerService:
         task = queue_engine.tasks.get(str(task_id))
         return bool(task and not task.is_finished and not task.is_cancelled)
 
+    def manual_release_key(self, filename: str, destination: Path) -> str:
+        parsed = self._release_episode(filename)
+        if not parsed:
+            return ""
+        season, episode = parsed
+        destination = destination.resolve()
+        matches = set()
+        for show in self.get_shows():
+            if show["category"] != "Series" or show["season"] != season:
+                continue
+            season_dir = self._show_folder(show, episode)
+            in_season = destination.is_relative_to(season_dir)
+            if not in_season and not self._matches_show(filename, show):
+                continue
+            folder_names = set()
+            if in_season:
+                folder_names.update(part.casefold() for part in destination.relative_to(season_dir).parts)
+            for quality in show["qualities"]:
+                folders = self._quality_folder_candidates(show, quality)
+                if any(name.casefold() in folder_names for name in folders) or self._quality_matches(filename, quality):
+                    matches.add(self._scheduled_key(show, episode, quality))
+        return matches.pop() if len(matches) == 1 else ""
+
+    def _manual_marker(self, key: str) -> Path:
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        return self.state_file.parent / "manual_eztv" / digest
+
+    def record_manual_video(self, video: Path) -> None:
+        key = self.manual_release_key(video.name, video.parent)
+        if key:
+            marker = self._manual_marker(key)
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.touch()
+
     async def _download_release_job(
         self,
         bot,
@@ -869,7 +936,16 @@ class EZTVTrackerService:
             return None
         chat_id = int(admin_ids[0])
 
-        source = "Nyaa" if anime_show else "EZTV"
+        if show["category"] == "Series":
+            manual_pending = any(
+                task.manual_eztv_key == key and self._task_is_active(task.task_id)
+                for task in queue_engine.tasks.values()
+            )
+            if manual_pending or self._manual_marker(key).exists():
+                logging.info("Skipped EZTV release covered by a manual download: %s", key)
+                return None
+
+        source = "Nyaa" if anime_show else release.get("source", "EZTV")
         queue_task = await queue_engine.add_task(
             "download",
             f"{source} [{show['title']} {self._episode_tag(show['season'], episode)} {quality}]",
@@ -888,6 +964,7 @@ class EZTVTrackerService:
             DailyActivityService.record(
                 "eztv_release_queued",
                 media_title=show["title"],
+                folder_title=self._show_folder_name(show),
                 category=show["category"],
                 episode=self._episode_tag(show["season"], episode),
                 quality=quality,
@@ -961,73 +1038,48 @@ class EZTVTrackerService:
 
         return updates
 
-    @staticmethod
-    def _series_index_report_lines(shows: list[dict[str, Any]]) -> list[str]:
-        """Render highlighted public index links for the series represented in a report."""
-        if not shows:
-            return []
-        try:
-            servers = CuteFTPService.get_servers()
-        except Exception:
-            logging.exception("Could not load FTP servers for EZTV series index links")
-            return []
-        if not servers:
-            return []
+    async def _series_index_report_lines(self, shows: list[dict[str, Any]]) -> list[str]:
+        targets = {
+            (show["category"], self._show_folder_name(show))
+            for show in shows if show.get("category") in ("Series", "Anime")
+        }
+        return await series_index_lines(targets, limit=30)
 
-        lines: list[str] = []
-        seen: set[tuple[str, str]] = set()
-        for show in shows:
-            title = str(show.get("title") or "").strip()
-            category = str(show.get("category") or "Series").strip().title()
-            if not title or category not in ("Series", "Anime"):
-                continue
-            remote_path = f"/English/{category}/{title}"
-            for server in servers:
-                url = CuteFTPService.build_public_url(server, remote_path)
-                if not url:
-                    continue
-                directory_url = url.rstrip("/") + "/"
-                key = (title.casefold(), directory_url.casefold())
-                if key in seen:
-                    continue
-                seen.add(key)
-                lines.append(
-                    f"• <b>{html.escape(title)}</b> — "
-                    f'<a href="{html.escape(directory_url, quote=True)}">📂 باز کردن ایندکس</a> '
-                    f"<i>({html.escape(str(server.get('name') or server.get('id') or 'سرور'))})</i>"
-                )
-                if len(lines) >= 30:
-                    break
-            if len(lines) >= 30:
-                break
-
-        if not lines:
-            return []
-        return ["", "🔗 <b>ایندکس پوشه سریال‌ها و انیمه‌ها:</b>", *lines]
-
-
-    async def poll_once(self, bot, send_summary: bool = True) -> dict[str, Any]:
+    async def poll_once(self, bot, send_summary: bool = True, *, force_uindex: bool = False) -> dict[str, Any]:
         async with self._poll_lock:
             shows = self.get_shows()
-            if not shows:
+            if not shows and not force_uindex:
                 return {"shows": 0, "queued": [], "message": "فهرست عناوین RSS هنوز تنظیم نشده است."}
 
             categories = list(dict.fromkeys(show["category"] for show in shows))
+            requests = [self._fetch_feed(category) for category in categories]
+            if force_uindex or "Series" in categories:
+                categories.append("UIndex")
+                requests.append(self.uindex.fetch(
+                    lambda message: self._send_admin_message(bot, message), force=force_uindex
+                ))
             feed_results = await asyncio.gather(
-                *(self._fetch_feed(category) for category in categories),
+                *requests,
                 return_exceptions=True,
             )
             releases_by_category = {}
             feed_errors = {}
+            uindex_count = None
             for category, result in zip(categories, feed_results):
                 if isinstance(result, asyncio.CancelledError):
                     raise result
                 if isinstance(result, Exception):
-                    source = "Nyaa" if category == "Anime" else "EZTV"
+                    source = "Nyaa" if category == "Anime" else "EZTV" if category == "Series" else category
                     logging.warning("%s RSS poll failed: %s", source, result)
                     feed_errors[source] = str(result)
                 else:
-                    releases_by_category[category] = result
+                    if category == "UIndex":
+                        uindex_count = len(result)
+                    group = "Series" if category == "UIndex" else category
+                    releases_by_category.setdefault(group, []).extend(result)
+            uindex_status = {"uindex_count": uindex_count, "uindex_pending": self.uindex.pending}
+            if not shows:
+                return {"shows": 0, "queued": [], "feed_errors": feed_errors, **uindex_status}
             state = self._load_state()
             seen_ids = set(str(x) for x in state.get("seen_item_ids", []))
             added_ids: list[str] = []
@@ -1035,6 +1087,7 @@ class EZTVTrackerService:
             queued: list[dict[str, str]] = []
             already_local: list[str] = []
             already_remote: list[str] = []
+            series_stats = dict(title=0, eligible=0, quality=0, skipped_queue=0)
             current_time = datetime.now(timezone.utc)
 
             for show in shows:
@@ -1050,6 +1103,7 @@ class EZTVTrackerService:
                 # days, and several episode entries can appear in a single poll.
                 for _, release, release_episode, matching_qualities in self._show_releases(
                     show, releases_by_category[show["category"]], first_expected_episode,
+                    series_stats if show["category"] == "Series" else None,
                 ):
                     release_id = str(release["id"])
                     release_tag = self._episode_tag(show["season"], release_episode)
@@ -1112,6 +1166,8 @@ class EZTVTrackerService:
                                 "task_id": task_id,
                                 "release_title": release["title"],
                             })
+                        elif show["category"] == "Series":
+                            series_stats["skipped_queue"] += 1
                     if release_id not in seen_ids:
                         seen_ids.add(release_id)
                         added_ids.append(release_id)
@@ -1210,15 +1266,18 @@ class EZTVTrackerService:
                     show for show in shows
                     if str(show.get("title") or "").strip() in active_titles
                 ]
-                lines.extend(self._series_index_report_lines(active_shows))
+                lines.extend(await self._series_index_report_lines(active_shows))
                 await self._send_admin_message(bot, "\n".join(lines))
             return {
+                **uindex_status,
                 "shows": len(shows),
                 "queued": queued,
                 "completed_updates": completed_updates,
                 "already_local": already_local,
                 "already_remote": already_remote,
                 "release_count": sum(map(len, releases_by_category.values())),
+                "feed_counts": {category: len(items) for category, items in releases_by_category.items()},
+                "series_stats": series_stats,
                 "feed_errors": feed_errors,
             }
 
@@ -1426,8 +1485,6 @@ class EZTVTrackerService:
         today = local_now.date()
         lines = [
             f"📊 <b>گزارش روزانه EZTV — {local_now.strftime('%Y-%m-%d')}</b>",
-            f"🕘 منطقه زمانی: <code>{html.escape(str(self.get_config().get('timezone', 'Asia/Tehran')))}</code>",
-            "📌 فقط سریال‌ها و قسمت‌هایی نمایش داده می‌شوند که امروز در RSS یا صف دانلود فعالیت داشته‌اند.",
             "",
         ]
 
@@ -1476,70 +1533,21 @@ class EZTVTrackerService:
                     f"🎬 <b>{html.escape(show['title'])}</b> — "
                     f"<code>{tag}</code>"
                 )
-                lines.append(f"وضعیت: {headline}")
-                for task in active_downloads:
-                    lines.append(f"📄 <code>{html.escape(download_display_name(task)[:160])}</code>")
-
-                configured_days = show.get("release_days") or (
-                    [show.get("release_day")] if show.get("release_day") else []
-                )
-                configured_day_text = "، ".join(
-                    self.weekday_label(day) for day in configured_days
-                ) or "نامشخص / متغیر"
-                observed_days = self.observed_release_weekdays(show, state)
-                lines.append(f"📅 روزهای انتشار تنظیم‌شده: <b>{configured_day_text}</b>")
-                if observed_days:
-                    observed_labels = "، ".join(self.weekday_label(day) for day in observed_days)
-                    lines.append(f"📚 روز(های) ثبت‌شده از RSS: <b>{observed_labels}</b>")
-                else:
-                    lines.append("📚 روز انتشار ثبت‌شده: هنوز داده کافی وجود ندارد.")
-
-                quality_status = []
-                for folder_name, detail in status["quality_folders"].items():
-                    if detail["present"]:
-                        sources = []
-                        if detail["local"]:
-                            sources.append("محلی")
-                        if detail["remote"]:
-                            sources.append("سرور مقصد")
-                        quality_status.append(
-                            f"✅ {html.escape(folder_name)} ({' + '.join(sources)})"
-                        )
-                    else:
-                        quality_status.append(
-                            f"❌ {html.escape(folder_name)} (قسمت اضافه نشده)"
-                        )
-                if quality_status:
-                    lines.append("کیفیت‌ها: " + " | ".join(quality_status))
-                else:
-                    lines.append("کیفیت‌ها: هیچ پوشه کیفیتی در Workspace یا سرور مقصد شناسایی نشد.")
-
+                lines.append(headline)
+                present = [html.escape(name) for name, detail in status["quality_folders"].items()
+                           if detail["present"]]
+                if present:
+                    lines.append("کیفیت‌های موجود: " + "، ".join(present))
                 if status["missing_qualities"]:
-                    lines.append(
-                        "کیفیت‌های تنظیم‌شده و موجودنشده: "
-                        + ", ".join(html.escape(x) for x in status["missing_qualities"])
-                    )
-
-                if "softsub" in [str(x).casefold() for x in status["required_outputs"]]:
-                    sources = []
-                    if status["softsub_local"]:
-                        sources.append("محلی")
-                    if status["softsub_remote"]:
-                        sources.append("سرور مقصد")
-                    lines.append(
-                        "سافت‌ساب: "
-                        + ("✅ موجود (" + " + ".join(sources) + ")" if sources else "❌ موجود نیست")
-                    )
-                if "hardsub" in [str(x).casefold() for x in status["required_outputs"]]:
-                    sources = []
-                    if status["hardsub_local"]:
-                        sources.append("محلی")
-                    if status["hardsub_remote"]:
-                        sources.append("سرور مقصد")
-                    lines.append(
-                        "هاردساب: "
-                        + ("✅ موجود (" + " + ".join(sources) + ")" if sources else "❌ موجود نیست")
-                    )
+                    lines.append("در انتظار: " + "، ".join(html.escape(q) for q in status["missing_qualities"]))
+                outputs = []
+                required = {str(name).casefold() for name in status["required_outputs"]}
+                for key, label in (("softsub", "سافت‌ساب"), ("hardsub", "هاردساب")):
+                    if key in required:
+                        ready = status[f"{key}_local"] or status[f"{key}_remote"]
+                        outputs.append(("✅ " if ready else "⏳ ") + label)
+                if outputs:
+                    lines.append("  ·  ".join(outputs))
 
                 if not status["remote_checked"]:
                     lines.append("⚠️ بررسی سرور مقصد کامل نشد؛ وضعیت محلی جداگانه نمایش داده شده است.")
@@ -1558,11 +1566,7 @@ class EZTVTrackerService:
         if activity_count == 0:
             lines.append("امروز هیچ انتشار، دانلود صف‌شده یا پایان دانلودی برای سریال‌های ردیابی‌شده ثبت نشده است.")
         else:
-            lines.extend(self._series_index_report_lines(active_shows))
-        lines.append(
-            "تعریف «کامل»: تمام کیفیت‌های تعریف‌شده برای ردیاب و خروجی‌های موردنیاز سافت‌ساب/هاردساب "
-            "در Workspace یا سرور مقصد موجود باشند."
-        )
+            lines.extend(await self._series_index_report_lines(active_shows))
         return "\n".join(lines)
 
     async def _send_admin_message(self, bot, text: str) -> None:
@@ -1647,6 +1651,8 @@ class EZTVTrackerService:
             except (TypeError, ValueError):
                 interval = 300
             interval = max(60, min(interval, 24 * 60 * 60))
+            if self.uindex.next_check and any(show["category"] == "Series" for show in self.get_shows()) and config.get("enabled", True):
+                interval = min(interval, max(1, self.uindex.next_check - time.monotonic()))
             try:
                 await asyncio.sleep(interval)
             except asyncio.CancelledError:
@@ -1660,10 +1666,13 @@ class EZTVTrackerService:
             return
         self._task = asyncio.create_task(self._loop(bot), name="eztv-rss-tracker")
 
-    def stop(self) -> None:
+    async def stop(self) -> None:
         self._running = False
         if self._task is not None and not self._task.done():
             self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+        async with self._poll_lock:
+            await self.uindex.close()
         self._task = None
 
 

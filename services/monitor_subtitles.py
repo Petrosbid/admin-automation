@@ -9,8 +9,6 @@ import aiohttp
 from bs4 import BeautifulSoup
 from yarl import URL
 
-from core.config_loader import cfg
-from core.proxy_manager import ProxyManager
 
 
 SUBTITLE_SITES = {"digimovie", "avamovie"}
@@ -197,15 +195,13 @@ async def download_subtitle_video(
     context, url: str, dest_dir: Path, *, referer: str, user_agent: str, purchase_url: str,
     progress_callback=None,
 ) -> None:
-    use_proxy = bool(cfg.get("monitor", "browser_use_proxy", False))
-    connector = ProxyManager.get_aiohttp_connector() if use_proxy else None
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     tls.load_default_certs()
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=60)
     headers = {"Referer": referer.split("?", 1)[0], "User-Agent": user_agent}
     try:
         async with aiohttp.ClientSession(
-            connector=connector, trust_env=not use_proxy, timeout=timeout, headers=headers,
+            trust_env=False, timeout=timeout, headers=headers,
         ) as session:
             for _ in range(6):
                 cookies = {cookie["name"]: cookie["value"] for cookie in await context.cookies([url])}

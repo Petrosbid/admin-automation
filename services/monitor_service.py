@@ -20,7 +20,6 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from core.config_loader import cfg
-from core.proxy_manager import ProxyManager
 from services.monitor_subtitles import (
     SUBTITLE_SITES, SubtitleAccessRequired, download_subtitle_video,
     notification_episode, select_subtitle_video,
@@ -293,28 +292,12 @@ class SiteMonitorService:
                     "args": [
                         "--disable-blink-features=AutomationControlled",
                         "--start-maximized",
+                        "--no-proxy-server",
                         "--disable-http-cache",
                         "--no-first-run",
                         "--no-default-browser-check",
                     ],
                 }
-
-                # Chromium uses Windows/system proxy by default. Only force the bot's SOCKS
-                # proxy when the explicit monitor.browser_use_proxy setting is enabled.
-                use_proxy = bool(cfg.get("monitor", "browser_use_proxy", False))
-                if use_proxy:
-                    proxy_url = ProxyManager.get_proxy_url()
-                    if proxy_url:
-                        launch_kwargs["proxy"] = {"server": proxy_url}
-                        logging.info("Playwright Chromium will use configured proxy: %s", proxy_url)
-                    else:
-                        logging.warning(
-                            "monitor.browser_use_proxy is true, but no valid app proxy is configured."
-                        )
-                else:
-                    logging.info(
-                        "Playwright Chromium will use Windows/system proxy settings (browser_use_proxy=false)."
-                    )
 
                 # Use the bundled Chromium installed via the Playwright CLI.
                 # No channel='chrome' fallback: it used to hide the bundled-browser launch error.
@@ -673,6 +656,11 @@ class SiteMonitorService:
                         "این خطا به‌عنوان CAPTCHA در نظر گرفته نشد؛ احتمالاً دسترسی توسط سایت رد شده است."
                     )
 
+                from bot.site_login import notify_guest
+                try:
+                    await notify_guest(bot, page, site_key)
+                except Exception:
+                    logging.exception('Could not send login prompt for %s', site_key)
                 return page_html
 
         # Legacy HTTP scraping is used only when explicitly selected in config.yaml.
@@ -685,9 +673,7 @@ class SiteMonitorService:
                 "Pragma": "no-cache",
                 "Expires": "0",
             })
-            proxies = ProxyManager.get_requests_proxies()
-            if proxies:
-                scraper.proxies.update(proxies)
+            scraper.trust_env = False
             resp = scraper.get(fresh_url, timeout=25)
             resp.raise_for_status()
             return resp.text
@@ -786,11 +772,8 @@ class SiteMonitorService:
             # PSA returns HTTP 503 for aiohttp's default User-Agent.
             "User-Agent": "MediaBot/1.0 (RSS feed monitor)",
         }
-        connector = None
-        if cfg.get("monitor", "browser_use_proxy", False):
-            connector = ProxyManager.get_aiohttp_connector()
         async with aiohttp.ClientSession(
-            timeout=timeout, headers=headers, connector=connector, trust_env=connector is None
+            timeout=timeout, headers=headers, trust_env=False
         ) as session:
             async with session.get(self.get_site_url("psa")) as response:
                 response.raise_for_status()

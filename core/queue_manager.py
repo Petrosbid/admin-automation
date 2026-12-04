@@ -153,6 +153,7 @@ class QueueTask:
     batch_id: str | None = None
     awaiting_server_selection: bool = False
     download_name: str = ""
+    manual_eztv_key: str = ""
     download_work_dir: Path | None = None
 
     @property
