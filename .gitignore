@@ -6,3 +6,9 @@ venv/
 workspace/
 mediabot-data/
 logs/
+/.idea/auto.iml
+/.idea/misc.xml
+/.idea/.gitignore
+/.idea/modules.xml
+/.idea/inspectionProfiles/Project_Default.xml
+/.idea/vcs.xml
