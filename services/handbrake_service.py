@@ -186,7 +186,7 @@ class HandBrakeService:
            - در مرحله اول فقط فایل .ass به عنوان تنها ترک زیرنویس (Track 1) وارد HandBrake می‌شود و با --subtitle-burned=1
              به صورت ۱۰۰٪ قطعی روی تصویر هاردساب (Burn-in) می‌شود.
            - در مرحله دوم، زیرنویس انگلیسی (از فایل ارسالی، پوشه srt/EN یا داخل خود فیلم) به صورت سافت‌ساب (SoftSub)
-             به کانتینر MP4 فایل خروجی اضافه می‌شود.
+             به کانتینر Matroska فایل خروجی اضافه می‌شود.
         ۲. اگر فایل ورودی زیرنویس از نوع .srt باشد:
            - بولد و زرد (#fbff00) شده، روی تصویر هاردساب (Burn-in) می‌شود و هیچ زیرنویس انگلیسی‌ای به آن اضافه نمی‌گردد.
         فایل نهایی با پسوند .mp4 در مسیر خروجی ذخیره می‌شود.
@@ -214,7 +214,6 @@ class HandBrakeService:
         temp_en_srt = output_media_path.with_name(f"_temp_en_soft_{unique_tag}.srt")
         temp_mkv = output_media_path.with_name(f"_temp_hb_mux_{unique_tag}.mkv")
         temp_hb_encoded = output_media_path.with_name(f"_temp_hb_enc_{unique_tag}{cls.OUTPUT_SUFFIX}")
-        # merge_softsub کانتینر را از پسوند مسیر خروجی انتخاب می‌کند.
         temp_final_output = output_media_path.with_name(f"_temp_hb_final_{unique_tag}{cls.OUTPUT_SUFFIX}")
         brand = cfg.get("branding", "global_title_and_track_name", ".::EmpireBestTv.Com::.")
         handbrake_bin = cfg.get("paths", "handbrake_bin")
@@ -347,28 +346,17 @@ class HandBrakeService:
                 )
 
             # فقط پس از تأیید خروجی HandBrake، فایل نهایی منتشر می‌شود.
-            if is_ass_format and ready_en_srt and ready_en_srt.exists():
-                if progress_callback:
-                    progress_callback("در حال افزودن زیرنویس انگلیسی به صورت سافت‌ساب به فایل انکود شده...")
-                await MKVService.merge_softsub(
-                    video_path=temp_hb_encoded,
-                    output_path=temp_final_output,
-                    native_mp4=True,
-                    fa_sub_path=None,
-                    en_sub_path=ready_en_srt,
-                    keep_old_subs=False,
-                    custom_brand=brand,
-                    sync_mode="none",
-                    require_en_sub=True,
-                )
-            else:
-                await MKVService.merge_softsub(
-                    video_path=temp_hb_encoded,
-                    output_path=temp_final_output,
-                    native_mp4=True,
-                    keep_old_subs=False,
-                    custom_brand=brand,
-                )
+            if ready_en_srt is not None and progress_callback:
+                progress_callback("در حال افزودن زیرنویس انگلیسی به صورت سافت‌ساب به فایل انکود شده...")
+            await MKVService.merge_softsub(
+                video_path=temp_hb_encoded,
+                output_path=temp_final_output,
+                native_mp4=ready_en_srt is None,
+                en_sub_path=ready_en_srt,
+                keep_old_subs=False,
+                custom_brand=brand,
+                require_en_sub=ready_en_srt is not None,
+            )
             temp_final_output.replace(output_media_path)
 
             if not output_media_path.is_file() or output_media_path.stat().st_size <= 0:

@@ -22,7 +22,6 @@ class SubtitleService:
     def read_subtitle_safe(sub_path: Path) -> str:
         """خواندن ایمن فایل زیرنویس با تشخیص خودکار انکودینگ و حذف کامل BOM و کاراکترهای مخرب"""
         raw_bytes = Path(sub_path).read_bytes()
-        raw_bytes = raw_bytes.replace(b"\x00", b"")
 
         if raw_bytes.startswith(b"\xef\xbb\xbf"):
             text = raw_bytes.decode("utf-8-sig", errors="replace")
@@ -42,7 +41,7 @@ class SubtitleService:
                     text = raw_bytes.decode("cp1256", errors="replace")
 
         # حذف کاراکترهای نامرئی BOM و جهت‌دهی از ابتدای کل فایل
-        text = text.lstrip("\ufeff\u200b\u200e\u200f\u202a\u202b\u202c\u202d\u202e")
+        text = text.replace("\x00", "").lstrip("\ufeff\u200b\u200e\u200f\u202a\u202b\u202c\u202d\u202e")
         # استانداردسازی تمام انواع خط جدید (حتی \r\r\n ناشی از باگ ویندوز) به \n خالص
         text = re.sub(r"\r+\n", "\n", text).replace("\r", "\n")
         return text
@@ -346,7 +345,7 @@ class SubtitleService:
                             dest_f = temp_extract_dir.joinpath(*rel_parts)
                             dest_f.parent.mkdir(parents=True, exist_ok=True)
                             with zf.open(member) as src, open(dest_f, "wb") as dst:
-                                dst.write(src.read())
+                                shutil.copyfileobj(src, dst)
                     extracted_ok = True
                 except Exception as ez:
                     last_err = str(ez)

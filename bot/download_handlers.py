@@ -16,6 +16,7 @@ from aiogram.fsm.state import StatesGroup, State
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from core.config_loader import cfg
+from core.file_names import safe_basename
 from core.queue_manager import (
     download_display_name,
     queue_engine,
@@ -41,9 +42,12 @@ from bot.keyboards import (
 router = Router()
 
 # حافظه موقت برای نگهداری آیتم‌هایی که پس از اتمام دانلود منتظر تایید نام یا تصمیم FullHD توسط ادمین هستند
-PENDING_POST_DL_ITEMS: dict[str, dict] = {}
-PENDING_LINK_ACTIONS: dict[str, dict] = {}
-_ACTIVE_FULLHD_BATCH_MONITORS: set[asyncio.Task] = set()
+if "PENDING_POST_DL_ITEMS" not in globals():
+    PENDING_POST_DL_ITEMS: dict[str, dict] = {}
+if "PENDING_LINK_ACTIONS" not in globals():
+    PENDING_LINK_ACTIONS: dict[str, dict] = {}
+if "_ACTIVE_FULLHD_BATCH_MONITORS" not in globals():
+    _ACTIVE_FULLHD_BATCH_MONITORS: set[asyncio.Task] = set()
 
 
 class DownloadStates(StatesGroup):
@@ -216,7 +220,8 @@ async def _send_missing_remote_folder_upload_prompt(
         parse_mode="Markdown"
     )
 
-_english_download_locks: WeakValueDictionary = WeakValueDictionary()
+if "_english_download_locks" not in globals():
+    _english_download_locks: WeakValueDictionary = WeakValueDictionary()
 
 
 async def _extract_and_queue_fullhd_english_subtitle(
@@ -1793,13 +1798,23 @@ async def cb_direct_dl(call: CallbackQuery, state: FSMContext):
     )
 
 
+async def _save_torrent(message: Message) -> Path:
+    directory = cfg.data_dir / "_incoming_torrents" / uuid.uuid4().hex
+    directory.mkdir(parents=True)
+    path = directory / safe_basename(message.document.file_name, "download.torrent")
+    try:
+        await message.bot.download(message.document, destination=path)
+    except (Exception, asyncio.CancelledError):
+        path.unlink(missing_ok=True)
+        directory.rmdir()
+        raise
+    return path
+
+
 @router.message(DownloadStates.waiting_direct_link)
 async def handle_direct_link_input(message: Message, state: FSMContext):
     if message.document and message.document.file_name and message.document.file_name.lower().endswith(".torrent"):
-        temp_dir = cfg.data_dir / "_incoming_torrents"
-        temp_dir.mkdir(parents=True, exist_ok=True)
-        t_path = temp_dir / message.document.file_name
-        await message.bot.download(message.document, destination=t_path)
+        t_path = await _save_torrent(message)
         targets = [str(t_path.resolve())]
     elif message.text:
         targets = _extract_batch_links(message.text)
@@ -1911,6 +1926,9 @@ async def handle_new_dl_subfolder_name(message: Message, state: FSMContext):
                 break
 
     new_dir = (curr_dir / raw_name).resolve()
+    root = Path(cfg.get("paths", "workspace_dir")).resolve()
+    if root not in new_dir.parents or any(safe_basename(part) != part for part in Path(raw_name).parts) or not Path(raw_name).parts:
+        return await message.answer("مسیر پوشه معتبر نیست.")
     new_dir.mkdir(parents=True, exist_ok=True)
 
     parts_low = [p.lower() for p in new_dir.parts]
@@ -2284,11 +2302,7 @@ async def cb_extmode_link_start(call: CallbackQuery, state: FSMContext):
 async def handle_link_for_sub_extract(message: Message, state: FSMContext):
     targets: list[str] = []
     if message.document and message.document.file_name and message.document.file_name.lower().endswith(".torrent"):
-        job_uid = str(uuid.uuid4())[:6]
-        temp_dir = cfg.data_dir / f"SubExtract_{job_uid}"
-        temp_dir.mkdir(parents=True, exist_ok=True)
-        t_path = temp_dir / message.document.file_name
-        await message.bot.download(message.document, destination=t_path)
+        t_path = await _save_torrent(message)
         targets = [str(t_path.resolve())]
     elif message.text:
         targets = _extract_batch_links(message.text)
@@ -2618,10 +2632,7 @@ async def receive_download_torrent(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return
     if message.document.file_name and message.document.file_name.lower().endswith(".torrent"):
-        temp_dir = cfg.data_dir / "_incoming_torrents"
-        temp_dir.mkdir(parents=True, exist_ok=True)
-        t_path = temp_dir / message.document.file_name
-        await message.bot.download(message.document, destination=t_path)
+        t_path = await _save_torrent(message)
 
         await state.update_data(pending_direct_targets=[str(t_path.resolve())], telegram_video_id=None)
         workspace = Path(cfg.get("paths", "workspace_dir")).resolve()

@@ -18,8 +18,6 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from core.config_loader import cfg
-import time
-import logging
 from aiogram.types import Message
 from aiogram.exceptions import TelegramRetryAfter, TelegramBadRequest
 
@@ -112,14 +110,15 @@ PENDING_SERVER_SELECTIONS: dict[str, dict] = getattr(
 )
 
 # Context inherited by child asyncio tasks created during an automation job.
-_CURRENT_AUTOMATION_BATCH_ID: ContextVar[str | None] = ContextVar(
-    "current_automation_batch_id",
-    default=None,
-)
-_CURRENT_AUTOMATION_NOTIFY_COMPLETION: ContextVar[bool] = ContextVar(
-    "current_automation_notify_completion",
-    default=True,
-)
+if "_CURRENT_AUTOMATION_BATCH_ID" not in globals():
+    _CURRENT_AUTOMATION_BATCH_ID: ContextVar[str | None] = ContextVar(
+        "current_automation_batch_id",
+        default=None,
+    )
+    _CURRENT_AUTOMATION_NOTIFY_COMPLETION: ContextVar[bool] = ContextVar(
+        "current_automation_notify_completion",
+        default=True,
+    )
 
 
 def register_notif_path(path_obj: Path | str) -> str:
@@ -248,14 +247,11 @@ class QueueManager:
         self._workers: list[asyncio.Task] = []
         self._worker_meta: dict[asyncio.Task, tuple[str, int]] = {}
         self._bot: Bot | None = None
-        self._known_chats: set[int] = set()
 
     def _ensure_internal_structures(self):
         """تضمین وجود ساختارهای داخلی در صورت ارتقای کلاس هنگام Hot-Reload"""
         if not hasattr(self, "_worker_meta") or self._worker_meta is None:
             self._worker_meta = {}
-        if not hasattr(self, "_known_chats") or self._known_chats is None:
-            self._known_chats = set()
         for q in self.QUEUE_TYPES:
             if q not in self.pending_lists:
                 self.pending_lists[q] = []
@@ -267,15 +263,10 @@ class QueueManager:
     def set_bot(self, bot: Bot):
         self._bot = bot
 
-    def register_chat(self, chat_id: int):
-        self._ensure_internal_structures()
-        if chat_id:
-            self._known_chats.add(int(chat_id))
-
     def _get_target_chat_ids(self) -> list[int]:
         self._ensure_internal_structures()
         raw_admins = cfg.get("telegram", "admin_ids", [])
-        chat_ids: set[int] = set(self._known_chats)
+        chat_ids: set[int] = set()
 
         if isinstance(raw_admins, (int, str)):
             try:
@@ -310,7 +301,9 @@ class QueueManager:
         # تضمین زنده بودن ورکرها قبل از افزودن تسک
         self.start_workers()
 
-        task_id = str(uuid.uuid4())[:6]
+        task_id = uuid.uuid4().hex[:8]
+        while task_id in self.tasks:
+            task_id = uuid.uuid4().hex[:8]
         effective_notify_completion = (
             _CURRENT_AUTOMATION_NOTIFY_COMPLETION.get()
             if notify_completion is None
@@ -777,9 +770,15 @@ class QueueManager:
                     )
 
                 if task_notify_completion:
-                    await self._send_completion_notification(task, res)
+                    try:
+                        await self._send_completion_notification(task, res)
+                    except Exception:
+                        logging.exception("Could not send completion notice for %s", task.task_id)
 
             except asyncio.CancelledError:
+                if task.is_finished and asyncio.current_task().cancelling():
+                    raise
+                task.is_cancelled = True
                 task.finished_ts = time.time()
                 task.status = "🛑 لغو شد"
                 task.progress = "متوقف شده توسط کاربر"
@@ -790,6 +789,8 @@ class QueueManager:
                     queue_type=task.queue_type,
                     title=task.title,
                 )
+                if asyncio.current_task().cancelling():
+                    raise
             except Exception as e:
                 if getattr(e, "requires_server_selection", False):
                     server_choices = list(getattr(e, "servers", []) or [])

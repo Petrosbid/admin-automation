@@ -47,75 +47,18 @@ def _append_pagination_row(
 
 
 def main_menu_kb() -> InlineKeyboardMarkup:
-    """منوی اصلی گروه‌بندی‌شده با برچسب‌های کوتاه‌تر و چیدمان سازگار با موبایل."""
     builder = InlineKeyboardBuilder()
-
-    # عملیات اصلی
-    builder.row(
-        InlineKeyboardButton(
-            text="🚀 اتوماسیون هوشمند",
-            callback_data="menu:smart_auto"
-        )
+    rows = (
+        (("🚀 اتوماسیون هوشمند", "menu:smart_auto"),),
+        (("⬇️ دانلود لینک یا تورنت", "menu:direct_dl"), ("📊 صف پردازش", "menu:queues")),
+        (("🗂 مدیریت فایل‌ها", "menu:file_mgr"), ("📁 ساخت پوشه", "menu:create_folder")),
+        (("📤 ارسال زیرنویس", "menu:upload_sub_target"), ("📝 استخراج زیرنویس", "menu:link_extract_sub")),
+        (("🎬 انکود و افزودن زیرنویس", "menu:sub_to_files"),),
+        (("📡 پایش سایت‌ها", "menu:monitor"), ("📺 پیگیری سریال‌ها", "eztv:page:0")),
+        (("⚙️ تنظیمات", "menu:settings"),),
     )
-
-    # پایش و وضعیت سیستم
-    builder.row(
-        InlineKeyboardButton(
-            text="📡 مانیتورینگ",
-            callback_data="menu:monitor"
-        ),
-        InlineKeyboardButton(
-            text="📊 صف و پردازش‌ها",
-            callback_data="menu:queues"
-        )
-    )
-
-    # دریافت محتوا
-    builder.row(
-        InlineKeyboardButton(
-            text="⬇️ دانلود لینک / تورنت",
-            callback_data="menu:direct_dl"
-        )
-    )
-
-    # مدیریت فایل و پوشه
-    builder.row(
-        InlineKeyboardButton(
-            text="📁 ساخت پوشه",
-            callback_data="menu:create_folder"
-        ),
-        InlineKeyboardButton(
-            text="🗂 فایل‌منیجر",
-            callback_data="menu:file_mgr"
-        )
-    )
-
-    # زیرنویس و پردازش ویدئو
-    builder.row(
-        InlineKeyboardButton(
-            text="📤 آپلود زیرنویس",
-            callback_data="menu:upload_sub_target"
-        ),
-        InlineKeyboardButton(
-            text="📝 استخراج زیرنویس",
-            callback_data="menu:link_extract_sub"
-        )
-    )
-    builder.row(
-        InlineKeyboardButton(
-            text="🎬 SoftSub / HardSub / Encode",
-            callback_data="menu:sub_to_files"
-        )
-    )
-
-    # تنظیمات
-    builder.row(
-        InlineKeyboardButton(
-            text="⚙️ تنظیمات",
-            callback_data="menu:settings"
-        )
-    )
-
+    for row in rows:
+        builder.row(*(InlineKeyboardButton(text=text, callback_data=action) for text, action in row))
     return builder.as_markup()
 
 
@@ -966,31 +909,11 @@ def queue_management_kb(
 ) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
 
-    builder.row(
-        InlineKeyboardButton(
-            text="🔄 بروزرسانی لحظه‌ای",
-            callback_data=f"qpage:{page}"
-        ),
-        InlineKeyboardButton(
-            text="🧹 پاکسازی تمام‌شده‌ها",
-            callback_data=f"qact:clear_finished:{page}"
-        ),
-    )
-
-    if total_pages > 1:
-        nav_buttons = []
-        if page > 0:
-            nav_buttons.append(
-                InlineKeyboardButton(text="⬅️ قبلی", callback_data=f"qpage:{page - 1}")
-            )
-        nav_buttons.append(
-            InlineKeyboardButton(text=f"📄 صفحه {page + 1} از {total_pages}", callback_data="qnoop")
-        )
-        if page < total_pages - 1:
-            nav_buttons.append(
-                InlineKeyboardButton(text="بعدی ➡️", callback_data=f"qpage:{page + 1}")
-            )
-        builder.row(*nav_buttons)
+    controls = [InlineKeyboardButton(text="🔄 تازه‌سازی", callback_data=f"qpage:{page}")]
+    if page_tasks:
+        controls.append(InlineKeyboardButton(text="پاک‌سازی تمام‌شده‌ها", callback_data=f"qact:clear_finished:{page}"))
+    builder.row(*controls)
+    _append_pagination_row(builder, "qpage", page, total_pages)
 
     for t in page_tasks:
         status_str = str(getattr(t, "status", ""))
@@ -1006,7 +929,7 @@ def queue_management_kb(
         if is_done:
             builder.row(
                 InlineKeyboardButton(
-                    text=f"✅ #{task_id} · {task_title}",
+                    text=f"{status_str} · #{task_id} · {task_title}",
                     callback_data="qnoop"
                 )
             )
@@ -1016,6 +939,8 @@ def queue_management_kb(
                     callback_data=f"qdel:{task_id}:{page}"
                 )
             )
+        elif getattr(t, "awaiting_server_selection", False):
+            builder.row(InlineKeyboardButton(text=f"لغو انتظار انتخاب سرور · #{task_id}", callback_data=f"qcancel:{task_id}:{page}"))
         elif is_pending:
             builder.row(
                 InlineKeyboardButton(

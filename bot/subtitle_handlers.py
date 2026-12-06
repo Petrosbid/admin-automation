@@ -17,6 +17,7 @@ from aiogram.fsm.state import StatesGroup, State
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from core.config_loader import cfg
+from core.file_names import safe_basename
 from core.queue_manager import queue_engine, safe_throttled_edit_text
 from services.downloader_service import DownloaderService
 from services.subtitle_review import review_base_dir, sample_report, save_aligned_subtitle
@@ -39,10 +40,14 @@ router = Router()
 incoming_subtitle_router = Router()
 
 # نگه‌داشتن reference تسک‌های مانیتور تا زمان پایان آن‌ها.
-_ACTIVE_AUTOMATION_MONITORS: set[asyncio.Task] = set()
-PENDING_INCOMING_SUBTITLES: dict[str, dict] = {}
-PENDING_REMOTE_SUBTITLE_DOWNLOADS: dict[str, dict] = {}
-_PENDING_SUBTITLE_ALBUMS: dict[tuple[int, int, str, str], dict[str, Any]] = {}
+if "_ACTIVE_AUTOMATION_MONITORS" not in globals():
+    _ACTIVE_AUTOMATION_MONITORS: set[asyncio.Task] = set()
+if "PENDING_INCOMING_SUBTITLES" not in globals():
+    PENDING_INCOMING_SUBTITLES: dict[str, dict] = {}
+if "PENDING_REMOTE_SUBTITLE_DOWNLOADS" not in globals():
+    PENDING_REMOTE_SUBTITLE_DOWNLOADS: dict[str, dict] = {}
+if "_PENDING_SUBTITLE_ALBUMS" not in globals():
+    _PENDING_SUBTITLE_ALBUMS: dict[tuple[int, int, str, str], dict[str, Any]] = {}
 
 
 def _release_automation_monitor(task: asyncio.Task):
@@ -76,10 +81,7 @@ async def _collect_subtitle_documents(
             if not document:
                 continue
 
-            raw_name = document.file_name or f"subtitle_{index}.srt"
-            safe_name = re.sub(r'[<>:"/\\\\|?*]', "_", raw_name.replace("\\", "/").split("/")[-1]).strip()
-            if not safe_name:
-                safe_name = f"subtitle_{index}.srt"
+            safe_name = safe_basename(document.file_name, f"subtitle_{index}.srt")
 
             file_path = batch_root / f"file_{index:02d}" / safe_name
             file_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2584,7 +2586,7 @@ async def catch_direct_subtitle_drop_for_smart_auto(message: Message, state: FSM
     if current_state in _EXPLICIT_SUB_UPLOAD_STATES:
         return
 
-    fname = message.document.file_name or ""
+    fname = safe_basename(message.document.file_name)
     ext_low = Path(fname).suffix.lower()
     if ext_low not in (".srt", ".ass", ".ssa", ".zip", ".rar", ".7z"):
         logging.info(
@@ -3921,7 +3923,7 @@ async def handle_fa_sub_upload(message: Message, state: FSMContext):
     sub_dir = _get_sub_upload_dir_without_creating_3_folders(first_video)
     sub_dir.mkdir(parents=True, exist_ok=True)
 
-    orig_name = message.document.file_name or "subtitle.srt"
+    orig_name = safe_basename(message.document.file_name, "subtitle.srt")
     raw_dest = sub_dir / f"FA_{orig_name}"
     await message.bot.download(message.document, destination=raw_dest)
 
@@ -3984,7 +3986,7 @@ async def handle_en_sub_upload(message: Message, state: FSMContext):
     sub_dir = _get_sub_upload_dir_without_creating_3_folders(first_video)
     sub_dir.mkdir(parents=True, exist_ok=True)
 
-    orig_name = message.document.file_name or "subtitle_en.srt"
+    orig_name = safe_basename(message.document.file_name, "subtitle_en.srt")
     en_dest = sub_dir / f"EN_{orig_name}"
     await message.bot.download(message.document, destination=en_dest)
 
@@ -4263,7 +4265,7 @@ async def cb_outdest_browse_resume(call: CallbackQuery, state: FSMContext):
 @router.message(SubtitleStates.waiting_new_dest_subfolder_name)
 async def handle_new_dest_subfolder_name(message: Message, state: FSMContext):
     raw_name = re.sub(r'[<>:"/\\|?*]', "", (message.text or "").strip()).strip()
-    if not raw_name:
+    if not raw_name or safe_basename(raw_name) != raw_name:
         return await message.answer("⚠️ نام پوشه معتبر نیست. لطفاً دوباره ارسال کنید:")
 
     data = await state.get_data()

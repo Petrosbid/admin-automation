@@ -159,11 +159,12 @@ def _list_keyboard(entries: list[dict[str, Any]], page: int):
         InlineKeyboardButton(text="➕ افزودن سریال", callback_data="eztv:add"),
         InlineKeyboardButton(text="🔄 تازه‌سازی", callback_data=f"eztv:page:{page}"),
     )
+    builder.row(InlineKeyboardButton(text="بازگشت به منوی اصلی", callback_data="menu:home"))
     return builder.as_markup()
 
 
 async def _render_list(target: Message, page: int = 0, edit: bool = False):
-    entries = eztv_tracker_service.get_show_entries()
+    entries = eztv_tracker_service.get_display_entries()
     total_pages = max(1, (len(entries) + PAGE_SIZE - 1) // PAGE_SIZE)
     page = max(0, min(page, total_pages - 1))
 
@@ -212,7 +213,7 @@ async def _render_list(target: Message, page: int = 0, edit: bool = False):
 
 
 async def _render_detail(target: Message, index: int, edit: bool = True):
-    entries = eztv_tracker_service.get_show_entries()
+    entries = eztv_tracker_service.get_display_entries()
     if index < 0 or index >= len(entries):
         if edit:
             return await target.edit_text("⚠️ این مورد دیگر در فهرست وجود ندارد.")

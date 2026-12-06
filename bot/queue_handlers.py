@@ -6,7 +6,7 @@ from aiogram import Router, F
 from aiogram.types import CallbackQuery
 from aiogram.exceptions import TelegramBadRequest
 from core.queue_manager import queue_engine, QueueTask, download_display_name
-from bot.keyboards import queue_management_kb, main_menu_kb, smart_middle_truncate
+from bot.keyboards import queue_management_kb, smart_middle_truncate
 
 router = Router()
 
@@ -14,10 +14,10 @@ PAGE_SIZE = 5  # نمایش ۵ کارت پراسس با جزئیات کامل د
 
 QUEUE_HEADERS = {
     "ftp_download": "📥 دانلود از سرور (FTP)",
-    "download": "📥 DOWNLOAD (دانلودر)",
-    "mkvtoolnix": "🎬 SOFTSUB (سافت‌ساب)",
-    "handbrake": "🔥 HARDSUB / ENCODE (هندبریک)",
-    "upload": "☁️ FTP UPLOAD (آپلود به سرور)",
+    "download": "📥 دانلود",
+    "mkvtoolnix": "🎬 سافت‌ساب",
+    "handbrake": "🎞 انکود و هاردساب",
+    "upload": "☁️ آپلود به سرور",
 }
 
 
@@ -211,7 +211,7 @@ def _format_task_card_html(t: QueueTask, pending_pos: tuple[int, int] = (0, 0)) 
         lines.append(f"   ⚠️ <b>خطا:</b> <code>{safe_err}</code>")
 
     if t.queue_type != "download" and isinstance(t.result, list) and t.result:
-        first_link = html.escape(str(t.result[0]))
+        first_link = html.escape(smart_middle_truncate(str(t.result[0]), 100))
         lines.append(f"   🔗 <b>لینک ({len(t.result)}):</b> <code>{first_link}</code>")
 
     return "\n".join(lines)
@@ -255,20 +255,19 @@ def _extract_page_from_call(data: str) -> int:
     return 0
 
 
-async def _render_queue_message(call: CallbackQuery, page: int = 0):
+async def _render_queue_message(call: CallbackQuery, page: int = 0, notice: str = ""):
+    await call.answer(notice or None)
     all_tasks = queue_engine.get_queue_summary()
     if not all_tasks:
         try:
             await call.message.edit_text(
-                "📭 <b>در حال حاضر هیچ پراسسی در صف وجود ندارد.</b>",
-                reply_markup=main_menu_kb(),
+                "📊 <b>صف پردازش</b>\n\nصف خالی است.",
+                reply_markup=queue_management_kb([]),
                 parse_mode="HTML"
             )
         except TelegramBadRequest as e:
-            if "message is not modified" in str(e).lower():
-                await call.answer("📭 صف خالی است.")
-            else:
-                await call.message.answer("📭 در حال حاضر هیچ پراسسی در صف وجود ندارد.", reply_markup=main_menu_kb())
+            if "message is not modified" not in str(e).lower():
+                raise
         return
 
     running_count = sum(1 for t in all_tasks if "اجرا" in str(t.status))
@@ -286,7 +285,7 @@ async def _render_queue_message(call: CallbackQuery, page: int = 0):
     page_tasks = sorted_tasks[start_idx:end_idx]
 
     summary_banner = (
-        f"📊 <b>داشبورد زنده صف و پراسس‌ها (صفحه {page + 1} از {total_pages})</b>\n"
+        f"📊 <b>صف پردازش (صفحه {page + 1} از {total_pages})</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━\n"
         f"⚙️ در حال اجرا: <code>{running_count}</code>  ▏  ⏳ در انتظار: <code>{pending_count}</code>\n"
         f"✅ تکمیل‌شده: <code>{done_count}</code>  ▏  ❌ خطا/لغو: <code>{err_count}</code>\n"
@@ -302,19 +301,15 @@ async def _render_queue_message(call: CallbackQuery, page: int = 0):
 
     try:
         await call.message.edit_text(
-            full_text[:4000],
+            full_text,
             reply_markup=kb,
             parse_mode="HTML"
         )
-        await call.answer()
     except TelegramBadRequest as e:
         err_msg = str(e).lower()
-        if "message is not modified" in err_msg:
-            await call.answer("✅ اطلاعات داشبورد بروز است.")
-        else:
-            plain_text = re.sub(r"<[^>]+>", "", full_text)
+        if "message is not modified" not in err_msg:
+            plain_text = html.unescape(re.sub(r"<[^>]+>", "", full_text))
             await call.message.edit_text(plain_text[:4000], reply_markup=kb)
-            await call.answer()
 
 
 @router.callback_query(F.data == "menu:queues")
@@ -337,8 +332,7 @@ async def cb_queue_noop(call: CallbackQuery):
 async def cb_clear_finished_tasks(call: CallbackQuery):
     page = _extract_page_from_call(call.data)
     removed_count = queue_engine.clear_finished_tasks()
-    await call.answer(f"🧹 تعداد {removed_count} پراسس تمام‌شده پاکسازی شد!", show_alert=True)
-    await _render_queue_message(call, page=page)
+    await _render_queue_message(call, page, f"{removed_count} مورد از تاریخچه حذف شد.")
 
 
 @router.callback_query(F.data.startswith("qdel:"))
@@ -346,9 +340,9 @@ async def cb_delete_single_task(call: CallbackQuery):
     parts = call.data.split(":")
     task_id = parts[1]
     page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
-    queue_engine.remove_task(task_id)
-    await call.answer(f"🗑 پراسس #{task_id} حذف شد.")
-    await _render_queue_message(call, page=page)
+    task = queue_engine.tasks.get(task_id)
+    removed = task and task.is_finished and queue_engine.remove_task(task_id)
+    await _render_queue_message(call, page, "از تاریخچه حذف شد." if removed else "این مورد قابل حذف نیست.")
 
 
 @router.callback_query(F.data.startswith("qcancel:"))
@@ -356,10 +350,13 @@ async def cb_cancel_and_remove_task(call: CallbackQuery):
     parts = call.data.split(":")
     task_id = parts[1]
     page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
-    queue_engine.cancel_task(task_id)
-    queue_engine.remove_task(task_id)
-    await call.answer(f"🛑 پراسس #{task_id} متوقف و حذف شد.", show_alert=True)
-    await _render_queue_message(call, page=page)
+    task = queue_engine.tasks.get(task_id)
+    if task and not task.is_finished and queue_engine.cancel_task(task_id):
+        queue_engine.remove_task(task_id)
+        notice = "درخواست لغو ثبت شد."
+    else:
+        notice = "این پردازش دیگر فعال نیست."
+    await _render_queue_message(call, page, notice)
 
 
 @router.callback_query(F.data.startswith("qprio:"))
@@ -372,7 +369,7 @@ async def cb_change_task_priority(call: CallbackQuery):
     moved = queue_engine.move_pending_task(task_id, direction)
     if moved:
         pos, total_p = queue_engine.get_pending_position(task_id)
-        await call.answer(f"✅ اولویت #{task_id} به جایگاه {pos} از {total_p} تغییر یافت!")
+        notice = f"جایگاه جدید {pos} از {total_p}"
     else:
-        await call.answer("⚠️ امکان جابجایی بیشتر در این جهت وجود ندارد.")
-    await _render_queue_message(call, page=page)
+        notice = "جابجایی در این جهت ممکن نیست."
+    await _render_queue_message(call, page, notice)

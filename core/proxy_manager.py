@@ -52,11 +52,13 @@ class ProxyManager:
             raw_url = f"socks5://{raw_url}"
 
         # ۳. اطمینان از وجود پورت معتبر در آدرس نهایی
-        parsed_final = urlparse(raw_url)
-        if not parsed_final.hostname or not parsed_final.port:
-            logging.error(
-                f"❌ آدرس پروکسی نامعتبر است ({raw_url}). فرمت صحیح: socks5://127.0.0.1:10808 یا http://ip:port"
-            )
+        try:
+            parsed_final = urlparse(raw_url)
+            valid = parsed_final.hostname and parsed_final.port
+        except ValueError:
+            valid = False
+        if not valid:
+            logging.error("آدرس پروکسی معتبر نیست. نام میزبان و پورت را بررسی کنید.")
             return None
 
         return raw_url

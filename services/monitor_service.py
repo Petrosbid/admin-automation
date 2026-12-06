@@ -1035,6 +1035,8 @@ class SiteMonitorService:
             ))
             return builder.as_markup()
         safe_title = post["title"][:35].replace(":", "").replace("/", " ")
+        # Telegram limits callback_data to 64 UTF-8 bytes, including the prefix.
+        safe_title = safe_title.encode("utf-8")[:64 - len("qmkdir:")].decode("utf-8", errors="ignore")
         builder.row(
             InlineKeyboardButton(text="📁 ساخت پوشه برای این عنوان", callback_data=f"qmkdir:{safe_title}")
         )

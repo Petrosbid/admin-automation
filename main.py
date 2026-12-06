@@ -1,30 +1,13 @@
-import ssl
-
-_orig_create_default_context = ssl.create_default_context
-
-
-def _unverified_ssl_context(*args, **kwargs) -> ssl.SSLContext:
-    ctx = _orig_create_default_context(*args, **kwargs)
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    return ctx
-
-
-ssl.create_default_context = _unverified_ssl_context
-ssl._create_default_https_context = _unverified_ssl_context
-
 import asyncio
 import importlib
 import logging
 import msvcrt
 import sys
 import traceback
-import urllib3
-from aiohttp import TCPConnector
 from aiogram import Bot, Dispatcher, Router, BaseMiddleware
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.filters import Command
-from aiogram.types import Message, TelegramObject
+from aiogram.types import Message, Update
 
 from core.config_loader import cfg
 from core.proxy_manager import ProxyManager
@@ -39,9 +22,9 @@ import bot.eztv_handlers as eztv_handlers_mod
 import bot.queue_handlers as queue_handlers_mod
 import bot.download_handlers as download_handlers_mod
 import bot.subtitle_handlers as subtitle_handlers_mod
+import bot.settings_handlers as settings_mod
 import bot.handlers as main_handlers_mod
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -71,35 +54,31 @@ RELOADABLE_MODULES_ORDER = [
     "bot.download_handlers",
     "bot.subtitle_handlers",
     "bot.eztv_handlers",
+    "bot.settings_handlers",
     "bot.handlers",
 ]
 
 system_router = Router()
 
 
-class RegisterAdminChatMiddleware(BaseMiddleware):
-    """ثبت خودکار آیدی چت ادمین در QueueManager با هر کلیک یا پیام برای تضمین ارسال نوتیفیکیشن‌ها"""
-    async def __call__(self, handler, event: TelegramObject, data: dict):
+class AdminAccessMiddleware(BaseMiddleware):
+    async def __call__(self, handler, event: Update, data: dict):
         user = data.get("event_from_user")
-        if user and user.id in (cfg.get("telegram", "admin_ids", []) or []):
-            queue_mod.queue_engine.register_chat(user.id)
+        if not user or user.id not in (cfg.get("telegram", "admin_ids", []) or []):
+            if event.callback_query:
+                await event.callback_query.answer("این پنل فقط برای مدیران است.", show_alert=True)
+            return
         return await handler(event, data)
-
-
-def create_bot_session(proxy_url: str | None) -> AiohttpSession:
-    session = AiohttpSession(proxy=proxy_url) if proxy_url else AiohttpSession()
-    session._connector_init["ssl"] = _unverified_ssl_context()
-    if not proxy_url:
-        session._connector_type = TCPConnector
-    return session
 
 
 def _attach_all_routers(dp: Dispatcher):
     dp.sub_routers.clear()
 
-    for r in (
+    for router in (
         system_router,
         site_login_mod.router,
+        main_handlers_mod.navigation_router,
+        settings_mod.router,
         queue_handlers_mod.router,
         download_handlers_mod.router,
         subtitle_handlers_mod.router,
@@ -107,17 +86,8 @@ def _attach_all_routers(dp: Dispatcher):
         main_handlers_mod.router,
         subtitle_handlers_mod.incoming_subtitle_router,
     ):
-        r._parent_router = None
-
-    dp.include_router(system_router)
-    dp.include_router(site_login_mod.router)
-    dp.include_router(queue_handlers_mod.router)
-    dp.include_router(download_handlers_mod.router)
-    dp.include_router(subtitle_handlers_mod.router)
-    dp.include_router(eztv_handlers_mod.router)
-    dp.include_router(main_handlers_mod.router)
-    # Final fallback: only receives documents not handled by dedicated upload/torrent flows.
-    dp.include_router(subtitle_handlers_mod.incoming_subtitle_router)
+        router._parent_router = None
+        dp.include_router(router)
 
 
 async def hot_reload_code(dp: Dispatcher, bot: Bot) -> tuple[bool, str]:
@@ -145,8 +115,6 @@ async def hot_reload_code(dp: Dispatcher, bot: Bot) -> tuple[bool, str]:
 
         # ارتقای کلاس و ری‌استارت ورکرهای بیکار تا کد جدید نوتیفیکیشن بلافاصله در _worker_loop فعال شود
         active_engine.__class__ = queue_mod.QueueManager
-        if not hasattr(active_engine, "_known_chats"):
-            active_engine._known_chats = set()
         active_engine.set_bot(bot)
         active_engine.restart_workers_for_hot_reload()
         queue_mod.queue_engine = active_engine
@@ -198,14 +166,14 @@ async def main():
 
     proxy_url = ProxyManager.get_proxy_url()
     if proxy_url:
-        logging.info(f"Using Proxy: {proxy_url}")
+        logging.info("Connecting through the configured proxy.")
     else:
         logging.info("Connecting directly without proxy...")
 
-    session = create_bot_session(proxy_url)
+    session = AiohttpSession(proxy=proxy_url)
     bot = Bot(token=bot_token, session=session)
     dp = Dispatcher()
-    dp.update.outer_middleware(RegisterAdminChatMiddleware())
+    dp.update.outer_middleware(AdminAccessMiddleware())
 
     _attach_all_routers(dp)
     logging.info("Telegram routers registered successfully.")

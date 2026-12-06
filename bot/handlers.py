@@ -1,4 +1,6 @@
 import asyncio
+import html
+import uuid
 import math
 import re
 import shutil
@@ -6,11 +8,13 @@ from pathlib import Path
 from aiogram import Router, F
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.filters import CommandStart, Command
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import StatesGroup, State
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from core.config_loader import cfg
+from core.file_names import safe_basename
 from core.queue_manager import queue_engine
 from services.downloader_service import DownloaderService
 from services.subtitle_service import SubtitleService
@@ -20,23 +24,11 @@ from services.automation_service import AutomationService
 from bot.keyboards import (
     BROWSER_PAGE_SIZE, main_menu_kb, monitor_menu_kb,
     folder_structure_choice_kb, target_folders_kb,
-    file_browser_kb, cuteftp_destination_kb
+    file_browser_kb, cuteftp_destination_kb, smart_middle_truncate
 )
 
 router = Router()
-
-SECTION_LABELS = {
-    "branding": "🏷 تگ سایت و نام ترک‌ها (Branding)",
-    "subtitle_style": "🎨 استایل، فونت و رنگ زیرنویس",
-    "subtitle_sync": "🔄 تنظیمات سینک خودکار زیرنویس",
-    "concurrency": "⚡ تعداد پردازش همزمان (HandBrake / MKV)",
-    "cuteftp": "☁️ مشخصات سرور دانلود و CuteFTP",
-    "qbittorrent": "🧲 تنظیمات qBittorrent WebUI",
-    "proxy": "🌐 تنظیمات پروکسی (SOCKS5 / HTTP)",
-    "monitor": "📡 تنظیمات مانیتورینگ ۵ دقیقه‌ای سایت‌ها",
-    "paths": "📂 مسیر فایل‌های اجرایی و پوشه‌ها",
-}
-
+navigation_router = Router()
 
 class MainStates(StatesGroup):
     waiting_new_folder_name = State()
@@ -46,8 +38,6 @@ class MainStates(StatesGroup):
     waiting_new_fav_cuteftp_path = State()
     waiting_batch_rename_pattern = State()
     waiting_rename_dir = State()
-    waiting_new_config_value = State()
-    waiting_new_site_url = State()
 
 
 def is_admin(user_id: int) -> bool:
@@ -80,263 +70,34 @@ def _build_renamed_filename(pattern: str, orig_path: Path, index_1based: int, to
     return f"{final_stem}{orig_ext}"
 
 
-@router.message(CommandStart())
-async def cmd_start(message: Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
-        return await message.answer("⛔ شما دسترسی ادمین ندارید.")
-    await state.clear()
-    brand = cfg.get("branding", "global_title_and_track_name", ".::EmpireBestTv.Com::.")
-    hb_workers = cfg.get("concurrency", "handbrake_workers", 2)
-    await message.answer(
-        f"🎬 **پنل اتوماسیون مدیا و آپلودر ({brand})**\n\n"
-        f"🔥 ظرفیت هاردساب همزمان HandBrake: **`{hb_workers}` پردازش موازی**\n"
-        "📦 پشتیبانی کامل از اکسترکت فایل‌های `.zip` و `.rar` و صفحه‌بندی دایرکتوری‌ها\n"
-        "⚙️ برای تغییر مستقیم تنظیمات از دستور `/settings` استفاده کنید.",
-        reply_markup=main_menu_kb(),
-        parse_mode="Markdown"
+def _home_text() -> str:
+    brand = cfg.get("branding", "global_title_and_track_name") or ""
+    tasks = queue_engine.tasks.values()
+    running = sum(task.running_asyncio_task is not None and not task.is_finished for task in tasks)
+    waiting = sum(not task.is_finished for task in tasks) - running
+    return (
+        f"🎬 <b>پنل مدیریت رسانه</b>\n{html.escape(str(brand))}\n\n"
+        f"در حال پردازش  <b>{running}</b>     در انتظار  <b>{waiting}</b>"
     )
+
+
+@navigation_router.message(CommandStart())
+async def cmd_start(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer(_home_text(), reply_markup=main_menu_kb(), parse_mode="HTML")
 
 
 @router.callback_query(F.data == "menu:home")
 async def cb_home(call: CallbackQuery, state: FSMContext):
     await state.clear()
-    brand = cfg.get("branding", "global_title_and_track_name", ".::EmpireBestTv.Com::.")
-    await call.message.edit_text(
-        f"🎬 **پنل اتوماسیون مدیا و آپلودر ({brand})**\nیکی از گزینه‌های زیر را انتخاب کنید:",
-        reply_markup=main_menu_kb(),
-        parse_mode="Markdown"
-    )
+    await call.answer()
+    await call.message.edit_text(_home_text(), reply_markup=main_menu_kb(), parse_mode="HTML")
 
 
 @router.callback_query(F.data == "menu:reload_cfg")
 async def cb_reload_cfg(call: CallbackQuery):
     cfg.reload()
     await call.answer("✅ فایل config.yaml با موفقیت بازخوانی شد!", show_alert=True)
-
-
-# ==================== بخش تنظیمات تعاملی (/settings) ====================
-def _sections_kb() -> InlineKeyboardMarkup:
-    builder = InlineKeyboardBuilder()
-    for sec_key, label in SECTION_LABELS.items():
-        if sec_key in cfg.data:
-            builder.row(InlineKeyboardButton(text=label, callback_data=f"cfgsec:{sec_key}"))
-    builder.row(InlineKeyboardButton(text="🔙 بازگشت به منوی اصلی", callback_data="menu:home"))
-    return builder.as_markup()
-
-
-def _section_keys_kb(section: str) -> InlineKeyboardMarkup:
-    builder = InlineKeyboardBuilder()
-    sec_data = cfg.get(section) or {}
-    if isinstance(sec_data, dict):
-        for k, v in sec_data.items():
-            if isinstance(v, (dict, list)):
-                continue
-            val_preview = "🟢 True" if v is True else ("🔴 False" if v is False else str(v)[:28])
-            builder.row(
-                InlineKeyboardButton(
-                    text=f"✏️ {k}: {val_preview}",
-                    callback_data=f"cfgkey:{section}:{k}"
-                )
-            )
-
-    if section == "monitor":
-        sites_cfg = monitor_service.get_all_sites_config()
-        for s_key, s_info in sites_cfg.items():
-            status_icon = "🟢 فعال" if s_info["enabled"] else "🔴 غیرفعال"
-            short_url = s_info["url"].replace("https://", "").replace("http://", "").rstrip("/")
-            builder.row(
-                InlineKeyboardButton(
-                    text=f"{status_icon} | {s_info['title']}",
-                    callback_data=f"monsite:toggle:{s_key}"
-                ),
-                InlineKeyboardButton(
-                    text=f"🔗 تغییر لینک ({short_url[:18]})",
-                    callback_data=f"monsite:url:{s_key}"
-                )
-            )
-        builder.row(InlineKeyboardButton(text="📡 بازگشت به پنل مانیتورینگ", callback_data="menu:monitor"))
-
-    builder.row(InlineKeyboardButton(text="🔙 بازگشت به دسته‌بندی تنظیمات", callback_data="menu:settings"))
-    return builder.as_markup()
-
-
-def _parse_typed_value(raw_text: str, old_value):
-    clean = raw_text.strip()
-    if isinstance(old_value, bool):
-        return clean.lower() in ("true", "1", "yes", "on", "فعال")
-    if isinstance(old_value, int):
-        return int(clean)
-    if isinstance(old_value, float):
-        return float(clean)
-    return clean
-
-
-@router.message(Command("settings"))
-async def cmd_settings(message: Message, state: FSMContext):
-    if not is_admin(message.from_user.id):
-        return await message.answer("⛔ شما دسترسی ادمین ندارید.")
-    await state.clear()
-    cfg.reload()
-    await message.answer(
-        "⚙️ **پنل مدیریت مستقیم تنظیمات (`config.yaml`)**\n\n"
-        "هر تغییری که در این بخش بدهید، بلافاصله در فایل `config.yaml` ذخیره و اعمال می‌شود.\n"
-        "بخش مورد نظر را انتخاب کنید:",
-        reply_markup=_sections_kb(),
-        parse_mode="Markdown"
-    )
-
-
-@router.callback_query(F.data == "menu:settings")
-async def cb_settings_home(call: CallbackQuery, state: FSMContext):
-    await state.clear()
-    cfg.reload()
-    await call.message.edit_text(
-        "⚙️ **پنل مدیریت مستقیم تنظیمات (`config.yaml`)**\n\n"
-        "بخش مورد نظر برای مشاهده یا ویرایش را انتخاب کنید:",
-        reply_markup=_sections_kb(),
-        parse_mode="Markdown"
-    )
-
-
-@router.callback_query(F.data.startswith("cfgsec:"))
-async def cb_open_config_section(call: CallbackQuery, state: FSMContext):
-    section = call.data.split(":", 1)[1]
-    sec_data = cfg.get(section) or {}
-    label = SECTION_LABELS.get(section, section)
-
-    lines = [f"⚙️ **بخش: {label}**\n"]
-    if isinstance(sec_data, dict):
-        for k, v in sec_data.items():
-            if isinstance(v, (dict, list)):
-                continue
-            lines.append(f"• `{k}` = `{v}`")
-
-    if section == "monitor":
-        lines.append("\n🌐 **وضعیت و آدرس فعلی تک‌تک سایت‌های مانیتورینگ:**")
-        sites_cfg = monitor_service.get_all_sites_config()
-        for s_key, s_info in sites_cfg.items():
-            st_badge = "🟢 فعال" if s_info["enabled"] else "🔴 غیرفعال"
-            lines.append(f"• **{s_info['title']}** ({st_badge}):\n  `{s_info['url']}`")
-        lines.append("\n👇 برای **فعال/غیرفعال کردن هر سایت** یا **وارد کردن لینک جدید**، روی دکمه مربوطه کلیک کنید:")
-    else:
-        lines.append("\n👇 برای تغییر هر مورد، روی دکمه آن کلیک کنید:")
-
-    await call.message.edit_text(
-        "\n".join(lines),
-        reply_markup=_section_keys_kb(section),
-        parse_mode="Markdown"
-    )
-
-
-@router.callback_query(F.data.startswith("monsite:toggle:"))
-async def cb_toggle_single_monitor_site(call: CallbackQuery, state: FSMContext):
-    site_key = call.data.split(":")[2]
-    new_state = monitor_service.toggle_site_enabled(site_key)
-    status_txt = "فعال 🟢" if new_state else "غیرفعال 🔴"
-    await call.answer(f"مانیتورینگ سایت {site_key.upper()} {status_txt} شد!")
-    call.data = "cfgsec:monitor"
-    await cb_open_config_section(call, state)
-
-
-@router.callback_query(F.data.startswith("monsite:url:"))
-async def cb_change_single_monitor_site_url(call: CallbackQuery, state: FSMContext):
-    site_key = call.data.split(":")[2]
-    sites_cfg = monitor_service.get_all_sites_config()
-    s_info = sites_cfg.get(site_key, {})
-    current_url = s_info.get("url", "")
-    title = s_info.get("title", site_key.upper())
-
-    await state.update_data(edit_site_key=site_key, edit_site_title=title)
-    await state.set_state(MainStates.waiting_new_site_url)
-
-    kb = InlineKeyboardBuilder()
-    kb.row(InlineKeyboardButton(text="🔙 انصراف و بازگشت", callback_data="cfgsec:monitor"))
-
-    url_prompt = (
-        "✏️ لینک جدید RSS را بفرستید (مثلاً `https://psarips.is/feed/`)."
-        if site_key == "psa"
-        else "✏️ لطفاً **لینک (دامنه) جدید سایت** را ارسال کنید (مثلاً `https://digimoviez54.top/`):"
-    )
-    await call.message.edit_text(
-        f"🔗 **تغییر آدرس سایت {title} (`{site_key}`)**\n\n"
-        f"🔹 آدرس فعلی (برای کپی لمس کنید):\n`{current_url}`\n\n"
-        f"{url_prompt}",
-        reply_markup=kb.as_markup(),
-        parse_mode="Markdown"
-    )
-
-
-@router.message(MainStates.waiting_new_site_url)
-async def handle_new_site_url_input(message: Message, state: FSMContext):
-    new_url = (message.text or "").strip()
-    if not new_url or "." not in new_url:
-        return await message.answer("⚠️ آدرس وارد شده معتبر نیست. لطفاً لینک کامل سایت را بفرستید:")
-
-    data = await state.get_data()
-    site_key = data["edit_site_key"]
-    title = data.get("edit_site_title", site_key)
-
-    monitor_service.set_site_url(site_key, new_url)
-    saved_url = monitor_service.get_site_url(site_key)
-    await state.clear()
-
-    await message.answer(
-        f"✅ آدرس سایت **{title}** با موفقیت به:\n`{saved_url}`\nتغییر یافت و در `config.yaml` ذخیره شد!",
-        reply_markup=_section_keys_kb("monitor"),
-        parse_mode="Markdown"
-    )
-
-
-@router.callback_query(F.data.startswith("cfgkey:"))
-async def cb_edit_config_key(call: CallbackQuery, state: FSMContext):
-    _, section, key = call.data.split(":", 2)
-    current_val = cfg.get(section, key)
-
-    if isinstance(current_val, bool):
-        new_val = not current_val
-        cfg.set_value(section, key, new_val)
-        await call.answer(f"✅ مقدار {key} به {new_val} تغییر یافت!")
-        call.data = f"cfgsec:{section}"
-        return await cb_open_config_section(call, state)
-
-    await state.update_data(cfg_section=section, cfg_key=key)
-    await state.set_state(MainStates.waiting_new_config_value)
-
-    kb = InlineKeyboardBuilder()
-    kb.row(InlineKeyboardButton(text="🔙 انصراف و بازگشت", callback_data=f"cfgsec:{section}"))
-
-    await call.message.edit_text(
-        f"✏️ **ویرایش تنظیمات `{section}.{key}`**\n\n"
-        f"🔹 مقدار فعلی (برای کپی لمس کنید):\n`{current_val}`\n\n"
-        "لطفاً **مقدار جدید** را در چت ارسال کنید:",
-        reply_markup=kb.as_markup(),
-        parse_mode="Markdown"
-    )
-
-
-@router.message(MainStates.waiting_new_config_value)
-async def handle_new_config_value(message: Message, state: FSMContext):
-    data = await state.get_data()
-    section = data["cfg_section"]
-    key = data["cfg_key"]
-    old_val = cfg.get(section, key)
-
-    try:
-        new_val = _parse_typed_value(message.text or "", old_val)
-    except ValueError:
-        return await message.answer(
-            f"⚠️ فرمت مقدار وارد شده صحیح نیست! مقدار قبلی (`{old_val}`) عددی بوده است. لطفاً یک عدد معتبر بفرستید:",
-            parse_mode="Markdown"
-        )
-
-    cfg.set_value(section, key, new_val)
-    await state.clear()
-
-    await message.answer(
-        f"✅ مقدار `{section}.{key}` با موفقیت به:\n`{new_val}`\nتغییر یافت و در `config.yaml` ذخیره شد!",
-        reply_markup=_section_keys_kb(section),
-        parse_mode="Markdown"
-    )
 
 
 # ==================== بخش مانیتورینگ ۵ دقیقه‌ای سایت‌ها ====================
@@ -471,7 +232,7 @@ async def cb_mkdir_in_current_dir(call: CallbackQuery, state: FSMContext):
 async def cb_quick_mkdir_from_monitor(call: CallbackQuery, state: FSMContext):
     folder_title = call.data.split(":", 1)[1]
     folders = DownloaderService.create_movie_folders(folder_title)
-    await state.update_data(target_sub_dir=str(folders["sub"]), target_base_dir=str(folders["base"]))
+    await state.update_data(target_sub_dir=str(folders["sub"]), target_base_dir=str(folders["base"]), current_dir=str(folders["base"]))
 
     kb = InlineKeyboardBuilder()
     kb.row(InlineKeyboardButton(text="📥 آپلود زیرنویس / ZIP / RAR در همین پوشه", callback_data="qsub:now"))
@@ -491,6 +252,7 @@ async def cb_quick_mkdir_from_monitor(call: CallbackQuery, state: FSMContext):
 async def handle_new_folder_name(message: Message, state: FSMContext):
     raw_name = (message.text or "").strip()
     safe_name = re.sub(r'[<>:"/\\|?*]', "", raw_name).strip().replace(" ", ".")
+    safe_name = safe_basename(safe_name.replace("_", "."))
     if not safe_name:
         return await message.answer("⚠️ نام پوشه معتبر نیست. دوباره ارسال کنید:")
 
@@ -670,7 +432,9 @@ async def handle_target_folder_sub_file(message: Message, state: FSMContext):
     dest_dir = Path(data["target_sub_dir"])
     dest_dir.mkdir(parents=True, exist_ok=True)
 
-    file_name = message.document.file_name or "subtitle.srt"
+    file_name = safe_basename(message.document.file_name, "subtitle.srt")
+    if Path(file_name).suffix.lower() not in SubtitleService.SUB_EXTENSIONS | SubtitleService.ARCHIVE_EXTENSIONS:
+        return await message.answer("فایل زیرنویس یا آرشیو زیرنویس را بفرستید.")
     dest_path = dest_dir / file_name
     await message.bot.download(message.document, destination=dest_path)
 
@@ -714,9 +478,10 @@ async def render_directory(
     root_dir = Path(cfg.get("paths", "workspace_dir")).resolve()
     AutomationService.ensure_workspace_root_categories()
     current_dir = current_dir.resolve()
-    current_dir.mkdir(parents=True, exist_ok=True)
+    if not current_dir.is_relative_to(root_dir) or not current_dir.is_dir():
+        current_dir = root_dir
     items = sorted(
-        [p for p in current_dir.iterdir() if p.name != "browser_profile" and not p.name.startswith("_")],
+        [p for p in current_dir.iterdir() if p.name != "browser_profile" and not p.name.startswith("_") and p.resolve().is_relative_to(root_dir)],
         key=lambda p: (not p.is_dir(), p.name.lower())
     )
 
@@ -733,46 +498,44 @@ async def render_directory(
         current_dir=str(current_dir),
         dir_items=[str(p.resolve()) for p in items],
         fm_selected_files=list(selected_files),
-        fm_page=page
+        fm_page=page,
+        delete_token=None,
     )
     is_root = (current_dir == root_dir)
 
     item_lines = []
-    for idx in range(start_idx, min(end_idx, total_items)):
-        p = items[idx]
-        if p.is_dir():
-            item_lines.append(f"`[{idx+1}]` 📁 `{p.name}`")
+    for idx, item in enumerate(items[start_idx:end_idx], start=start_idx + 1):
+        name = html.escape(smart_middle_truncate(item.name, 96))
+        if item.is_dir():
+            item_lines.append(f"{idx}. 📁 <code>{name}</code>")
         else:
-            is_sel = str(p.resolve()) in selected_files
-            mark = "✅ " if is_sel else ""
-            size_mb = p.stat().st_size / (1024 * 1024)
-            ext_low = p.suffix.lower()
-            icon = "🎬" if ext_low in [".mkv", ".mp4", ".avi", ".ts"] else ("📦" if ext_low in (".zip", ".rar", ".7z") else "📄")
-            item_lines.append(f"{mark}`[{idx+1}]` {icon} `{p.name}` _({size_mb:.1f} MB)_")
+            marker = "✅" if str(item.resolve()) in selected_files else "📄"
+            try:
+                size_mb = item.stat().st_size / (1024 * 1024)
+            except FileNotFoundError:
+                continue
+            item_lines.append(f"{idx}. {marker} <code>{name}</code> · {size_mb:.1f} MB")
 
-    listing_block = "\n".join(item_lines) if item_lines else "_(این پوشه خالی است)_"
-    page_badge = f" (صفحه {page + 1} از {total_pages} - کل: {total_items})" if total_pages > 1 else ""
-
+    listing = "\n".join(item_lines) or "این پوشه خالی است."
     msg_text = (
-        f"📂 **فایل‌منیجر{page_badge}**\n"
-        f"📍 مسیر فعلی:\n`{current_dir}`\n"
-        f"✅ **فایل‌های انتخاب‌شده:** `{len(selected_files)}` فایل\n\n"
-        f"📋 **لیست محتویات این صفحه (برای کپی نام لمس کنید):**\n{listing_block}\n\n"
-        "💡 _روی پوشه‌ها کلیک کنید تا باز شوند؛ روی فایل‌ها کلیک کنید تا تیک (`✅`) بخورند:_"
+        f"🗂 <b>مدیریت فایل‌ها</b>\n<code>{html.escape(smart_middle_truncate(str(current_dir), 200))}</code>\n\n"
+        f"{total_items} مورد  ·  {len(selected_files)} انتخاب‌شده  ·  صفحه {page + 1} از {total_pages}\n\n"
+        f"{listing}"
     )
-
     kb = file_browser_kb(items, is_root, selected_files, page=page)
     if isinstance(call_or_msg, CallbackQuery):
         try:
-            await call_or_msg.message.edit_text(msg_text[:4000], reply_markup=kb, parse_mode="Markdown")
-        except Exception:
-            await call_or_msg.answer()
+            await call_or_msg.message.edit_text(msg_text, reply_markup=kb, parse_mode="HTML")
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                raise
     else:
-        await call_or_msg.answer(msg_text[:4000], reply_markup=kb, parse_mode="Markdown")
+        await call_or_msg.answer(msg_text, reply_markup=kb, parse_mode="HTML")
 
 
 @router.callback_query(F.data == "menu:file_mgr")
 async def cb_file_mgr(call: CallbackQuery, state: FSMContext):
+    await state.set_state(None)
     data = await state.get_data()
     start_dir = Path(data.get("current_dir", cfg.get("paths", "workspace_dir")))
     if not start_dir.exists():
@@ -802,7 +565,7 @@ async def cb_file_item(call: CallbackQuery, state: FSMContext):
     idx = int(call.data.split(":")[1])
     data = await state.get_data()
     dir_items = data.get("dir_items", [])
-    if idx >= len(dir_items):
+    if not 0 <= idx < len(dir_items):
         return await call.answer("⚠️ آیتم یافت نشد.")
 
     selected_path = Path(dir_items[idx]).resolve()
@@ -943,6 +706,36 @@ async def cb_batch_rename_start(call: CallbackQuery, state: FSMContext):
     await call.message.edit_text(prompt_text[:4000], reply_markup=kb.as_markup(), parse_mode="Markdown")
 
 
+def _rename_files(targets: list[Path], pattern: str) -> list[Path]:
+    finals = [src.with_name(_build_renamed_filename(pattern, src, i, len(targets)))
+              for i, src in enumerate(targets, 1)]
+    if len(set(finals)) != len(finals) or any(dst.exists() and dst not in targets for dst in finals):
+        raise ValueError("فایلی با نام مقصد وجود دارد.")
+    if any(not src.is_file() for src in targets):
+        raise ValueError("یکی از فایل‌های انتخاب‌شده دیگر موجود نیست.")
+
+    staged = []
+    committed = []
+    try:
+        for src, dst in zip(targets, finals):
+            if str(src) == str(dst):
+                continue
+            temp = src.with_name(f"_ren_tmp_{uuid.uuid4().hex}")
+            src.rename(temp)
+            staged.append((src, temp, dst))
+        for src, temp, dst in staged:
+            temp.rename(dst)
+            committed.append((temp, dst))
+    except OSError:
+        # Move completed destinations aside before restoring overlapping source names.
+        for temp, dst in reversed(committed):
+            dst.rename(temp)
+        for src, temp, dst in reversed(staged):
+            temp.rename(src)
+        raise
+    return finals
+
+
 @router.message(MainStates.waiting_batch_rename_pattern)
 async def handle_batch_rename_submit(message: Message, state: FSMContext):
     pattern = (message.text or "").strip()
@@ -950,38 +743,24 @@ async def handle_batch_rename_submit(message: Message, state: FSMContext):
         return await message.answer("⚠️ لطفاً یک نام معتبر ارسال کنید:")
 
     data = await state.get_data()
-    targets = [Path(p).resolve() for p in data.get("rename_targets", []) if Path(p).exists()]
+    targets = [Path(p).resolve() for p in data.get("rename_targets", [])]
     if not targets:
         await state.set_state(None)
         return await message.answer("⚠️ فایل‌های انتخاب شده یافت نشدند.")
 
-    total = len(targets)
-    renamed_preview = []
-    new_selected = []
-
-    temp_pairs: list[tuple[Path, Path]] = []
     try:
-        for idx, old_p in enumerate(targets, start=1):
-            new_filename = _build_renamed_filename(pattern, old_p, idx, total)
-            final_p = old_p.with_name(new_filename)
-            temp_p = old_p.with_name(f"_ren_tmp_{idx}_{new_filename}")
-            old_p.rename(temp_p)
-            temp_pairs.append((temp_p, final_p))
+        renamed = _rename_files(targets, pattern)
+    except (OSError, ValueError) as exc:
+        return await message.answer(f"تغییر نام انجام نشد.\n{exc}")
 
-        for temp_p, final_p in temp_pairs:
-            temp_p.rename(final_p)
-            new_selected.append(str(final_p.resolve()))
-            renamed_preview.append(f"✅ `{final_p.name}`")
-    except Exception as e:
-        return await message.answer(f"❌ خطا در تغییر نام:\n`{e}`", parse_mode="Markdown")
-
+    new_selected = [str(path) for path in renamed]
+    renamed_preview = [f"• {path.name}" for path in renamed]
     await state.set_state(None)
     await state.update_data(fm_selected_files=new_selected)
 
     preview_block = "\n".join(renamed_preview[:15])
     await message.answer(
-        f"🎉 **تغییر نام `{len(new_selected)}` فایل با موفقیت انجام شد!**\n\n{preview_block}",
-        parse_mode="Markdown"
+        f"نام {len(new_selected)} فایل تغییر کرد.\n\n{preview_block}"
     )
     curr_dir = Path(data.get("current_dir", targets[0].parent))
     await render_directory(message, state, curr_dir, page=data.get("fm_page", 0))
@@ -991,18 +770,19 @@ async def handle_batch_rename_submit(message: Message, state: FSMContext):
 async def cb_batch_delete_ask(call: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     sel_files = sorted(data.get("fm_selected_files", []), key=_natural_sort_key)
-    if not sel_files and data.get("selected_video"):
-        sel_files = [data["selected_video"]]
+    if call.data == "vact:delete_file":
+        sel_files = [data["selected_video"]] if data.get("selected_video") else []
 
     if not sel_files:
         return await call.answer("⚠️ هیچ فایلی انتخاب نشده است!", show_alert=True)
 
-    await state.update_data(delete_targets=sel_files)
+    token = uuid.uuid4().hex[:12]
+    await state.update_data(delete_targets=sel_files, delete_token=token)
     file_lines = "\n".join([f"• `{Path(p).name}`" for p in sel_files[:15]])
 
     kb = InlineKeyboardBuilder()
     kb.row(
-        InlineKeyboardButton(text=f"✅ بله، حذف شود ({len(sel_files)} فایل)", callback_data="fact:confirm_batch_del"),
+        InlineKeyboardButton(text=f"✅ بله، حذف شود ({len(sel_files)} فایل)", callback_data=f"fact:confirm_batch_del:{token}"),
         InlineKeyboardButton(text="❌ انصراف", callback_data="menu:file_mgr"),
     )
     await call.message.edit_text(
@@ -1012,10 +792,14 @@ async def cb_batch_delete_ask(call: CallbackQuery, state: FSMContext):
     )
 
 
-@router.callback_query(F.data == "fact:confirm_batch_del")
+@router.callback_query(F.data.startswith("fact:confirm_batch_del"))
 async def cb_batch_delete_confirm(call: CallbackQuery, state: FSMContext):
     data = await state.get_data()
-    targets = [Path(p) for p in data.get("delete_targets", [])]
+    if not data.get("delete_token") or call.data != f"fact:confirm_batch_del:{data['delete_token']}":
+        return await call.answer("این درخواست حذف منقضی شده است.", show_alert=True)
+    await state.update_data(delete_token=None)
+    root = Path(cfg.get("paths", "workspace_dir")).resolve()
+    targets = [Path(p) for p in data.get("delete_targets", []) if Path(p).resolve().is_relative_to(root)]
     deleted_count = 0
 
     for p in targets:
@@ -1055,7 +839,7 @@ async def cb_rename_dir_start(call: CallbackQuery, state: FSMContext):
 @router.message(MainStates.waiting_rename_dir)
 async def handle_rename_dir_submit(message: Message, state: FSMContext):
     new_name = re.sub(r'[<>:"/\\|?*]', "", (message.text or "").strip()).strip()
-    if not new_name:
+    if not new_name or safe_basename(new_name) != new_name:
         return await message.answer("⚠️ نام وارد شده معتبر نیست. دوباره بفرستید:")
 
     data = await state.get_data()
@@ -1078,12 +862,14 @@ async def cb_delete_dir_ask(call: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     curr_dir = Path(data.get("current_dir", cfg.get("paths", "workspace_dir"))).resolve()
     root_dir = Path(cfg.get("paths", "workspace_dir")).resolve()
-    if curr_dir == root_dir:
+    if root_dir not in curr_dir.parents:
         return await call.answer("⛔ پوشه اصلی Workspace قابل حذف نیست!", show_alert=True)
 
+    token = uuid.uuid4().hex[:12]
+    await state.update_data(delete_token=token, delete_dir=str(curr_dir))
     kb = InlineKeyboardBuilder()
     kb.row(
-        InlineKeyboardButton(text="✅ بله، کل این پوشه حذف شود", callback_data="fact:confirm_del_dir"),
+        InlineKeyboardButton(text="✅ بله، کل این پوشه حذف شود", callback_data=f"fact:confirm_del_dir:{token}"),
         InlineKeyboardButton(text="❌ انصراف", callback_data="menu:file_mgr"),
     )
     await call.message.edit_text(
@@ -1094,10 +880,16 @@ async def cb_delete_dir_ask(call: CallbackQuery, state: FSMContext):
     )
 
 
-@router.callback_query(F.data == "fact:confirm_del_dir")
+@router.callback_query(F.data.startswith("fact:confirm_del_dir"))
 async def cb_delete_dir_confirm(call: CallbackQuery, state: FSMContext):
     data = await state.get_data()
-    curr_dir = Path(data["current_dir"]).resolve()
+    if not data.get("delete_token") or call.data != f"fact:confirm_del_dir:{data['delete_token']}":
+        return await call.answer("این درخواست حذف منقضی شده است.", show_alert=True)
+    curr_dir = Path(data["delete_dir"]).resolve()
+    root = Path(cfg.get("paths", "workspace_dir")).resolve()
+    if root not in curr_dir.parents or str(curr_dir) != data.get("current_dir"):
+        return await call.answer("پوشهٔ انتخاب‌شده تغییر کرده است.", show_alert=True)
+    await state.update_data(delete_token=None)
     parent_dir = curr_dir.parent
     dir_name = curr_dir.name
 

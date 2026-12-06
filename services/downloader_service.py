@@ -10,6 +10,7 @@ from typing import Callable
 import aiohttp
 import gdown
 from core.config_loader import cfg
+from core.file_names import safe_basename
 from core.proxy_manager import ProxyManager
 from core.queue_manager import set_download_file_name
 from services.fileq_service import download_fileq, is_fileq_url
@@ -56,8 +57,7 @@ class DownloaderService:
         """ساخت پوشه فیلم به همراه زیرپوشه‌های استاندارد SoftSub, Hardsub, srt"""
         workspace = Path(cfg.get("paths", "workspace_dir")).resolve()
         safe_name = re.sub(r'[<>:"/\\|?*]', "", movie_title).strip().replace(" ", ".")
-        if not safe_name:
-            safe_name = "Media_Download"
+        safe_name = safe_basename(safe_name, "Media_Download")
         base_dir = workspace / safe_name
 
         folders = {
@@ -510,13 +510,14 @@ class DownloaderService:
             progress_callback: Callable[[str], None] = None
     ) -> Path:
         filename = url.split("?")[0].rstrip("/").split("/")[-1] or "downloaded_video.mkv"
+        filename = safe_basename(filename, "downloaded_video.mkv")
         if "." not in filename:
             filename += ".mkv"
         out_file = dest_dir / filename
 
         connector = ProxyManager.get_aiohttp_connector()
         async with aiohttp.ClientSession(connector=connector) as session:
-            async with session.get(url, ssl=False) as resp:
+            async with session.get(url) as resp:
                 resp.raise_for_status()
                 set_download_file_name(out_file.name)
                 total = int(resp.headers.get("Content-Length", 0))
@@ -553,7 +554,7 @@ class DownloaderService:
             if "/folders/" in gdrive_url:
                 gdown.download_folder(url=gdrive_url, output=str(dest_dir), quiet=False, proxy=proxy_url)
             else:
-                gdown.download(url=gdrive_url, output=str(dest_dir) + "\\", quiet=False, fuzzy=True, proxy=proxy_url)
+                gdown.download(url=gdrive_url, output=str(dest_dir) + os.sep, quiet=False, proxy=proxy_url)
 
         await asyncio.to_thread(_sync_gdown)
         return dest_dir

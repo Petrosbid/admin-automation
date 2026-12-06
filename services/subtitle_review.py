@@ -243,7 +243,7 @@ async def sample_report(
         persian = [(start + offset, end + offset, line)
                    for start, end, line in dialogue(fa, folder, "fa") if end + offset > 0]
         if not persian:
-            return "⚠️ دیالوگ فارسی قابل‌خواندن پیدا نشد. زیرنویس را دستی بررسی کنید.", [], []
+            return "🟡 بررسی دستی لازم است\nدیالوگ فارسی قابل‌خواندن پیدا نشد.", [], []
         reference = review_video
         english = await _embedded_dialogue(review_video, folder) if review_video else []
         if not english and english_sidecar and english_sidecar.is_file():
@@ -252,11 +252,11 @@ async def sample_report(
         if not english:
             english, reference = await _english_dialogue(base_dir, episode, videos, folder, preferred_video)
 
-    if reference:
+    if reference and english:
         reference_name = html.escape(reference.name[:120])
         lines = [f"<b>مرجع انگلیسی</b>  ·  <code>{reference_name}</code>"]
     else:
-        lines = ["⚠️ مرجع انگلیسی FullHD پیدا نشد. زمان‌های فارسی را با ویدیو بررسی کنید."]
+        lines = ["🟡 <b>بررسی دستی لازم است</b>\nدیالوگ انگلیسی در دسترس نیست. زمان‌های فارسی را با ویدیو بررسی کنید."]
     if offset:
         lines.append(f"تنظیم دستی زمان فارسی  ·  <code>{offset:+d} ms</code>")
 
@@ -268,26 +268,28 @@ async def sample_report(
         remaining.remove(cue)
         samples.append(cue)
 
-    for start, end, line in sorted(samples):
-        block = [f"<b>فارسی</b>  {_timestamp(start)}\n{html.escape(line)}"]
-        overlaps = [cue for cue in english if cue[0] < end and cue[1] > start]
+    for number, (start, end, line) in enumerate(sorted(samples), 1):
+        heading = f"نمونهٔ {number}"
+        overlaps = [cue for cue in english
+                    if (cue[0] < end and cue[1] > start) or abs(cue[0] - start) < 1000]
         if overlaps:
             matches = sorted(overlaps, key=lambda cue: abs(cue[0] - start))[:2]
-            block.append("<b>انگلیسی</b>  ·  هم‌پوشانی زمانی")
+            heading = f"🟢 {heading} · هم‌پوشانی زمانی"
         else:
             before = [cue for cue in english if 0 < start - cue[0] <= NEARBY_MS]
             after = [cue for cue in english if 0 < cue[0] - start <= NEARBY_MS]
             matches = before[-1:] + after[:1]
             if matches:
-                block.append("<b>انگلیسی</b>  ·  نزدیک به زمان فارسی")
+                heading = f"🟡 {heading} · زمان نزدیک، نیاز به بررسی"
             elif english:
-                block.append("<b>انگلیسی</b>  ·  تا ۲ ثانیه قبل و بعد دیالوگی پیدا نشد")
+                heading = f"🔴 {heading} · دیالوگ هم‌زمان پیدا نشد"
+        block = [f"<b>{heading}</b>", f"فارسی  {_timestamp(start)}\n{html.escape(line)}"]
         for en_start, _, en_line in sorted(matches):
             delta = en_start - start
             difference = ""
             if delta:
                 direction = "زودتر" if delta < 0 else "دیرتر"
                 difference = f"  ·  <code>{abs(delta) / 1000:.3f}</code> ثانیه {direction}"
-            block.append(f"{_timestamp(en_start)}{difference}\n{html.escape(en_line)}")
+            block.append(f"انگلیسی  {_timestamp(en_start)}{difference}\n{html.escape(en_line)}")
         lines.append("\n".join(block))
     return "\n\n".join(lines), persian[:10], english[:10]

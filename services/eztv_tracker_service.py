@@ -8,7 +8,7 @@ import re
 import statistics
 import time
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -93,6 +93,23 @@ class EZTVTrackerService:
             encoding="utf-8",
         )
         temp.replace(self.managed_shows_file)
+
+    def get_display_entries(self) -> list[dict[str, Any]]:
+        entries = self.get_show_entries()
+        state = self._load_state()
+        for entry in entries:
+            try:
+                show = {
+                    **entry,
+                    "season": int(entry.get("season", 1)),
+                    "category": str(entry.get("category", "Series")).strip().title(),
+                    "title": str(entry["title"]).strip(),
+                    "next_episode": int(entry.get("next_episode", 1)),
+                }
+                entry["next_episode"] = self._episode_progress(show, state)
+            except (KeyError, ValueError, TypeError):
+                continue
+        return entries
 
     def migrate_show_state(
         self,
@@ -740,6 +757,71 @@ class EZTVTrackerService:
         )
         return local_files, remote_files, remote_info
 
+    async def _latest_server_episode(self, show: dict[str, Any]) -> int:
+        season = show["season"]
+        season_dir = self._show_folder(show, show["next_episode"])
+        root = AutomationService.compute_server_remote_dir_for_local_path(season_dir)
+
+        async def listing(path: str) -> dict[str, Any]:
+            info = await self._inspect_remote_directory(path, refresh=True)
+            if not info.get("checked") or info.get("unavailable_servers") or info.get("error"):
+                raise RuntimeError(f"Incomplete FTP listing for {path}")
+            return info
+
+        def episodes(info: dict[str, Any]) -> set[int]:
+            numbers = set()
+            for name in info.get("files", []):
+                if Path(name).suffix.casefold() in self.VIDEO_EXTENSIONS:
+                    tag = AutomationService.extract_episode_tag(name, fallback_season=season)
+                    if tag and tag.startswith(f"S{season:02d}E"):
+                        numbers.add(int(tag.split("E")[1]))
+            return numbers
+
+        info = await listing(root)
+        published = episodes(info)
+        folders = {
+            quality: {name.casefold() for name in self._quality_folder_candidates(show, quality)}
+            for quality in show["qualities"]
+        }
+        raw = {quality: set() for quality in folders}
+        for name in info.get("dirs", []):
+            folded = name.casefold()
+            output = "softsub" in folded or folded == "hardsub" or folded.endswith("-hardsub")
+            qualities = [quality for quality, names in folders.items() if folded in names]
+            if output or qualities:
+                found = episodes(await listing(f"{root.rstrip('/')}/{name}"))
+                if output:
+                    published.update(found)
+                for quality in qualities:
+                    raw[quality].update(found)
+        if raw:
+            published.update(set.intersection(*raw.values()))
+        return max(published, default=0)
+
+    async def _sync_server_progress(self, shows: list[dict[str, Any]], now: datetime) -> None:
+        if now.hour < 1:
+            return
+        today = now.date().isoformat()
+        state = self._load_state()
+        for show in shows:
+            key = self._show_state_key(show)
+            if state["progress"].get(key, {}).get("last_server_sync_date") == today:
+                continue
+            try:
+                latest = await self._latest_server_episode(show)
+            except Exception as exc:
+                logging.warning("Nightly episode check failed for %s: %s", key, exc)
+                continue
+            # Telegram may edit the show or its progress while FTP requests are in flight.
+            if show not in self.get_shows():
+                continue
+            state = self._load_state()
+            current = self._episode_progress(show, state)
+            item = state["progress"][key]
+            item["next_episode"] = max(current, latest + 1)
+            item["last_server_sync_date"] = today
+            self._save_state(state)
+
     @staticmethod
     def _is_quality_folder_name(name: str) -> bool:
         low = str(name or "").casefold()
@@ -1051,6 +1133,8 @@ class EZTVTrackerService:
             if not shows and not force_uindex:
                 return {"shows": 0, "queued": [], "message": "فهرست عناوین RSS هنوز تنظیم نشده است."}
 
+            await self._sync_server_progress(shows, datetime.now(self._timezone()))
+            shows = self.get_shows()
             categories = list(dict.fromkeys(show["category"] for show in shows))
             requests = [self._fetch_feed(category) for category in categories]
             if force_uindex or "Series" in categories:
@@ -1606,6 +1690,10 @@ class EZTVTrackerService:
         self._running = True
         logging.info("EZTV RSS tracker loop started.")
         while self._running:
+            local_now = datetime.now(self._timezone())
+            next_sync = local_now.replace(hour=1, minute=0, second=0, microsecond=0)
+            if next_sync <= local_now:
+                next_sync += timedelta(days=1)
             try:
                 config = self.get_config()
                 if bool(config.get("enabled", True)):
@@ -1639,6 +1727,7 @@ class EZTVTrackerService:
                         and state.get("last_daily_report_date") != today
                     ):
                         await self.send_daily_report(bot)
+                        state = self._load_state()
                         state["last_daily_report_date"] = today
                         self._save_state(state)
             except asyncio.CancelledError:
@@ -1651,6 +1740,7 @@ class EZTVTrackerService:
             except (TypeError, ValueError):
                 interval = 300
             interval = max(60, min(interval, 24 * 60 * 60))
+            interval = min(interval, max(0, next_sync.timestamp() - time.time()))
             if self.uindex.next_check and any(show["category"] == "Series" for show in self.get_shows()) and config.get("enabled", True):
                 interval = min(interval, max(1, self.uindex.next_check - time.monotonic()))
             try:

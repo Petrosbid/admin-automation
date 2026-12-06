@@ -6,7 +6,8 @@ pywin32
 beautifulsoup4
 lxml
 cloudscraper
-gdown
+gdown>=6,<7
 chardet
 ffsubsync
 patchright
+tzdata
