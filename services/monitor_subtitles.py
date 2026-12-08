@@ -149,11 +149,20 @@ def _avamovie_variants(soup, page_url: str, series: bool, requested_season: int)
     return variants, soup.select_one(".movie-dl-links .error-vip a.vip[href]")
 
 
-def select_subtitle_video(
+def is_series_url(url: str) -> bool:
+    return urlsplit(url).path.startswith(("/serie/", "/series/"))
+
+
+def select_subtitle_videos(
     site: str, page_html: str, page_url: str, season: int = 0, episode: int = 0,
-) -> tuple[SubtitleVideo, str]:
+    count: int = 1,
+) -> tuple[dict[int, SubtitleVideo | None], str]:
     soup = BeautifulSoup(page_html, "html.parser")
-    is_series = urlsplit(page_url).path.startswith(("/serie/", "/series/"))
+    is_series = is_series_url(page_url)
+    if urlsplit(page_url).path.startswith(("/sign-in/", "/account/login/")):
+        raise SubtitleAccessRequired("ابتدا در مرورگر ربات وارد سایت شوید.", page_url)
+    if count < 1 or (count > 1 and not is_series):
+        raise RuntimeError("انتخاب چند قسمت فقط برای سریال امکان‌پذیر است.")
     if is_series and not season:
         update = soup.select_one(".notif_items .item_notif, .item_info .se")
         if update:
@@ -171,14 +180,21 @@ def select_subtitle_video(
         locked = bool(pay)
 
     purchase_url = _https_url(page_url, pay.get("href", "")) if pay else ""
-    if is_series and variants:
-        selected_season = season or max(video.season for video in variants)
-        variants = [video for video in variants if video.season == selected_season]
-        if variants:
-            selected_episode = episode or max(video.episode for video in variants)
-            variants = [video for video in variants if video.episode == selected_episode]
+    if variants and not is_series:
+        return {0: min(variants, key=lambda video: video.size)}, purchase_url
     if variants:
-        return min(variants, key=lambda video: video.size), purchase_url
+        selected_season = season or max(video.season for video in variants)
+        best = {}
+        for video in variants:
+            if video.season == selected_season and (
+                video.episode not in best or video.size < best[video.episode].size
+            ):
+                best[video.episode] = video
+        if best:
+            last = episode or max(best)
+            selected = {n: best.get(n) for n in range(max(1, last - count + 1), last + 1)}
+            if any(selected.values()):
+                return selected, purchase_url
     if locked:
         login_url = _https_url(page_url, login.get("href", "")) if login else ""
         raise SubtitleAccessRequired(
@@ -186,9 +202,14 @@ def select_subtitle_video(
             "سایت برای فعال شدن لینک دانلود، اشتراک می‌خواهد.",
             login_url or purchase_url, purchase_url,
         )
-    if urlsplit(page_url).path.startswith(("/sign-in/", "/account/login/")):
-        raise SubtitleAccessRequired("ابتدا در مرورگر ربات وارد سایت شوید.", page_url)
     raise RuntimeError("نسخه سافت‌ساب دارای حجم و لینک دانلود برای این عنوان یا قسمت پیدا نشد.")
+
+
+def select_subtitle_video(
+    site: str, page_html: str, page_url: str, season: int = 0, episode: int = 0,
+) -> tuple[SubtitleVideo, str]:
+    videos, purchase_url = select_subtitle_videos(site, page_html, page_url, season, episode)
+    return next(video for video in videos.values() if video), purchase_url
 
 
 async def download_subtitle_video(

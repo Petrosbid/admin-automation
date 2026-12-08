@@ -1,6 +1,8 @@
 import asyncio
+import base64
 import logging
 import secrets
+import struct
 from time import monotonic
 from urllib.parse import urlsplit
 
@@ -14,6 +16,39 @@ router = Router()
 offers = {}
 active = set()
 answers = {}
+
+
+async def captcha_png(image):
+    # Read the current challenge at its original size. A second HTTP request
+    # could replace the challenge in the login session.
+    async def capture():
+        await image.scroll_into_view_if_needed(timeout=5000)
+        while True:
+            result = await image.evaluate("""img => {
+                const w = img.naturalWidth, h = img.naturalHeight;
+                if (!img.complete || w < 40 || h < 16) return null;
+                const canvas = document.createElement('canvas');
+                canvas.width = w;
+                canvas.height = h;
+                canvas.getContext('2d').drawImage(img, 0, 0);
+                try {
+                    return canvas.toDataURL('image/png').split(',')[1];
+                } catch (error) {
+                    if (error.name !== 'SecurityError') throw error;
+                    return 'screenshot';
+                }
+            }""")
+            if result == "screenshot":
+                # Cross-origin images may only be accessible as rendered pixels.
+                data = await image.screenshot(type="png")
+                width, height = struct.unpack_from(">II", data, 16)
+                if width >= 40 and height >= 16:
+                    return data
+            elif result:
+                return base64.b64decode(result, validate=True)
+            await asyncio.sleep(0.25)
+
+    return await asyncio.wait_for(capture(), timeout=12)
 
 
 def private_admin(event):
@@ -93,7 +128,12 @@ async def login(cb):
             question = await form.locator('input[name="secureq_key"] + span').inner_text()
             msg = await cb.message.answer(question + "\n" + prompt, reply_markup=ForceReply())
         else:
-            data = await form.locator('img[alt="captcha"]').screenshot()
+            try:
+                data = await captcha_png(form.locator('img[alt="captcha"]'))
+            except Exception:
+                logging.warning("Could not capture login captcha for %s", site, exc_info=True)
+                await cb.message.answer("تصویر کپچا دریافت نشد. لطفاً دوباره «تأیید ورود» را بزنید.")
+                return
             msg = await cb.message.answer_photo(BufferedInputFile(data, filename="captcha.png"),
                                                 caption=prompt, reply_markup=ForceReply())
         reply_key = (msg.chat.id, msg.message_id)

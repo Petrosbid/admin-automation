@@ -10,6 +10,7 @@ from typing import Callable
 import aiohttp
 import gdown
 from core.config_loader import cfg
+from services.process_utils import managed_process
 from core.file_names import safe_basename
 from core.proxy_manager import ProxyManager
 from core.queue_manager import set_download_file_name
@@ -143,311 +144,163 @@ class DownloaderService:
                 logging.warning(f"aria2c failed ({aria_err}), falling back to direct HTTP stream download...")
                 return await cls._download_http_direct(target, dest_dir, progress_callback)
 
+    @staticmethod
+    async def _run_qbt_download(dest_dir, list_torrents, add, remove, progress_callback):
+        """Track only a new torrent in this job's private staging directory."""
+        dest_key = os.path.normcase(os.path.normpath(str(dest_dir.resolve())))
+        before = {item["hash"].casefold() for item in await list_torrents()}
+        matched_hash = None
+
+        async def find_new():
+            candidates = [
+                item for item in await list_torrents()
+                if item.get("hash") and item["hash"].casefold() not in before
+                and item.get("save_path")
+                and os.path.normcase(os.path.normpath(item["save_path"])) == dest_key
+            ]
+            return candidates[0] if len(candidates) == 1 else None
+
+        async def cancel_download():
+            # The add request may already have reached qBittorrent even if we
+            # were cancelled before receiving its response or seeing the hash.
+            nonlocal matched_hash
+            async with asyncio.timeout(90 if not matched_hash else 10):
+                while True:
+                    try:
+                        if not matched_hash:
+                            item = await find_new()
+                            if item:
+                                matched_hash = item["hash"]
+                        if matched_hash:
+                            await remove(matched_hash, True)
+                            return
+                    except Exception:
+                        logging.warning("qBittorrent cancellation failed, retrying", exc_info=True)
+                    await asyncio.sleep(.5)
+
+        try:
+            await add()
+            try:
+                deadline = time.monotonic() + 90
+                while (item := await find_new()) is None:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("شناسه یکتای تورنت در پوشه اختصاصی دانلود پیدا نشد.")
+                    await asyncio.sleep(2)
+
+                matched_hash = item["hash"]
+                while item is not None:
+                    name = str(item.get("name") or "")
+                    set_download_file_name(name)
+                    progress = float(item.get("progress", 0)) * 100
+                    speed = float(item.get("dlspeed", 0)) / (1024 * 1024)
+                    if progress_callback:
+                        progress_callback(f"{progress:.1f}% | سرعت: {speed:.2f} MB/s ({name[:25]})")
+                    if progress >= 100:
+                        await remove(matched_hash, False)
+                        break
+                    await asyncio.sleep(3)
+                    item = next((t for t in await list_torrents()
+                                 if t["hash"].casefold() == matched_hash.casefold()), None)
+            except Exception as exc:
+                # A fallback after submission would start a second download.
+                raise _TorrentAlreadySubmittedError(
+                    f"تورنت به qBittorrent تحویل شد اما در پیگیری دانلود خطا رخ داد: {exc}"
+                ) from exc
+        except asyncio.CancelledError:
+            try:
+                await cancel_download()
+            except TimeoutError:
+                logging.error("Could not confirm qBittorrent cancellation for %s", dest_dir)
+            raise
+        return dest_dir
+
     @classmethod
     async def _download_qbt_webui_api(
-            cls,
-            target: str,
-            dest_dir: Path,
-            progress_callback: Callable[[str], None] = None
+            cls, target: str, dest_dir: Path, progress_callback: Callable[[str], None] = None
     ) -> Path:
-        qbt_cfg = cfg.get("qbittorrent") or {}
-        base_url = str(qbt_cfg.get("webui_url", "http://127.0.0.1:8080")).rstrip("/")
-        username = qbt_cfg.get("username", "admin")
-        password = qbt_cfg.get("password", "adminpassword")
-        dest_resolved = str(dest_dir.resolve())
-        dest_key = os.path.normcase(os.path.normpath(dest_resolved)).casefold()
-
+        settings = cfg.get("qbittorrent") or {}
+        base = str(settings.get("webui_url", "http://127.0.0.1:8080")).rstrip("/") + "/api/v2"
         timeout = aiohttp.ClientTimeout(total=30)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            login_resp = await session.post(
-                f"{base_url}/api/v2/auth/login",
-                data={"username": username, "password": password}
-            )
-            if login_resp.status != 200:
-                raise RuntimeError(f"qBittorrent WebUI HTTP {login_resp.status}")
+        # qBittorrent commonly serves its SID cookie from a loopback IP.
+        async with aiohttp.ClientSession(timeout=timeout, cookie_jar=aiohttp.CookieJar(unsafe=True)) as session:
+            login = await session.post(f"{base}/auth/login", data={
+                "username": settings.get("username", "admin"),
+                "password": settings.get("password", "adminpassword"),
+            })
+            if login.status != 200 or (await login.text()).strip() == "Fails.":
+                raise RuntimeError(f"qBittorrent login failed (HTTP {login.status})")
 
-            # Snapshot قبل از افزودن تورنت؛ هیچ وقت «جدیدترین تورنت کل برنامه»
-            # را به‌عنوان دانلود این تسک فرض نکن.
-            before_resp = await session.get(f"{base_url}/api/v2/torrents/info")
-            if before_resp.status != 200:
-                raise RuntimeError(f"qBittorrent info HTTP {before_resp.status}")
-            before_torrents = await before_resp.json()
-            before_hashes = {
-                str(item.get("hash", "")).casefold()
-                for item in (before_torrents if isinstance(before_torrents, list) else [])
-                if item.get("hash")
-            }
+            async def list_torrents():
+                response = await session.get(f"{base}/torrents/info")
+                if response.status != 200:
+                    raise RuntimeError(f"qBittorrent info HTTP {response.status}")
+                items = await response.json()
+                if not isinstance(items, list):
+                    raise RuntimeError("Invalid qBittorrent torrent list")
+                return items
 
             data = aiohttp.FormData()
-            data.add_field("savepath", dest_resolved)
-            try:
-                is_local_file = Path(target).is_file()
-            except OSError:
-                is_local_file = False
-
-            if is_local_file:
-                t_file = Path(target)
-                data.add_field(
-                    "torrents",
-                    t_file.read_bytes(),
-                    filename=t_file.name,
-                    content_type="application/x-bittorrent"
-                )
+            data.add_field("savepath", str(dest_dir.resolve()))
+            data.add_field("sequentialDownload", "true")
+            data.add_field("firstLastPiecePrio", "true")
+            if target.lower().endswith(".torrent") and Path(target).is_file():
+                path = Path(target)
+                data.add_field("torrents", path.read_bytes(), filename=path.name,
+                               content_type="application/x-bittorrent")
             else:
                 data.add_field("urls", target)
 
-            add_resp = await session.post(f"{base_url}/api/v2/torrents/add", data=data)
-            if add_resp.status != 200:
-                raise RuntimeError(f"qBittorrent add failed: {await add_resp.text()}")
+            async def add():
+                response = await session.post(f"{base}/torrents/add", data=data)
+                if response.status != 200 or (await response.text()).strip() == "Fails.":
+                    raise RuntimeError(f"qBittorrent add failed (HTTP {response.status})")
 
-            try:
-                # از این نقطه تورنت به qBittorrent تحویل داده شده؛ fallback به aria2
-                # خطر دانلود موازی/تکراری دارد و نباید اجرا شود.
-                start_ts = time.time()
-                matched_hash: str | None = None
-                target_torrent: dict | None = None
-                registration_deadline = start_ts + 90
+            async def remove(torrent_hash, delete_files):
+                response = await session.post(f"{base}/torrents/delete", data={
+                    "hashes": torrent_hash, "deleteFiles": "true" if delete_files else "false",
+                })
+                if response.status != 200:
+                    raise RuntimeError(f"qBittorrent delete HTTP {response.status}")
+                await response.read()
 
-                while time.time() < registration_deadline and not matched_hash:
-                    await asyncio.sleep(2)
-                    info_resp = await session.get(f"{base_url}/api/v2/torrents/info")
-                    if info_resp.status != 200:
-                        continue
-                    torrents = await info_resp.json()
-                    if not isinstance(torrents, list):
-                        continue
-
-                    candidates = []
-                    for item in torrents:
-                        raw_save = str(item.get("save_path", "") or "")
-                        save_key = os.path.normcase(os.path.normpath(raw_save)).casefold()
-                        torrent_hash = str(item.get("hash", "")).casefold()
-                        if save_key == dest_key and torrent_hash and torrent_hash not in before_hashes:
-                            candidates.append(item)
-
-                    if len(candidates) == 1:
-                        target_torrent = candidates[0]
-                        matched_hash = str(target_torrent.get("hash"))
-                    elif len(candidates) > 1:
-                        # اگر چند فایل تورنت با همین مسیر به طور همزمان اضافه شده‌اند،
-                        # نام/لینک همین درخواست را تطبیق می‌دهیم؛ وگرنه fail closed.
-                        target_names = {
-                            Path(target).name.casefold(),
-                            Path(target).stem.casefold(),
-                        }
-                        named = [
-                            item for item in candidates
-                            if str(item.get("name", "")).casefold() in target_names
-                               or Path(str(item.get("name", ""))).stem.casefold() in target_names
-                        ]
-                        if len(named) == 1:
-                            target_torrent = named[0]
-                            matched_hash = str(target_torrent.get("hash"))
-
-                if not matched_hash:
-                    raise _TorrentAlreadySubmittedError(
-                        "تورنت به qBittorrent تحویل شد اما تا ۹۰ ثانیه شناسهٔ یکتای آن در مسیر اختصاصی این دانلود پیدا نشد؛ "
-                        "برای جلوگیری از دانلود تکراری، fallback انجام نشد."
-                    )
-
-                set_download_file_name(str(target_torrent.get("name") or ""))
-                if progress_callback:
-                    progress_callback("تورنت در qBittorrent شناسایی شد؛ دریافت فایل‌ها آغاز شد...")
-
-                while True:
-                    await asyncio.sleep(3)
-                    info_resp = await session.get(f"{base_url}/api/v2/torrents/info")
-                    if info_resp.status != 200:
-                        continue
-                    torrents = await info_resp.json()
-                    if not isinstance(torrents, list):
-                        continue
-
-                    target_torrent = next(
-                        (
-                            item for item in torrents
-                            if str(item.get("hash", "")).casefold() == matched_hash.casefold()
-                        ),
-                        None,
-                    )
-                    if target_torrent is None:
-                        # حذف از qBittorrent پس از تکمیل، یا حذف دستی؛ وضعیت واقعی روی دیسک
-                        # را caller بررسی خواهد کرد.
-                        break
-
-                    progress = float(target_torrent.get("progress", 0.0)) * 100.0
-                    state = str(target_torrent.get("state", "")).lower()
-                    speed_mb = float(target_torrent.get("dlspeed", 0)) / (1024 * 1024)
-                    name = str(target_torrent.get("name", "Torrent"))
-                    set_download_file_name(str(target_torrent.get("name") or ""))
-
-                    if progress_callback:
-                        progress_callback(f"{progress:.1f}% | سرعت: {speed_mb:.2f} MB/s ({name[:25]})")
-
-                    if progress >= 100.0:
-                        await session.post(
-                            f"{base_url}/api/v2/torrents/delete",
-                            data={"hashes": matched_hash, "deleteFiles": "false"}
-                        )
-                        break
-            except _TorrentAlreadySubmittedError:
-                raise
-            except Exception as exc:
-                raise _TorrentAlreadySubmittedError(
-                    f"تورنت به qBittorrent تحویل شده اما در زمان ردیابی همان دانلود خطا رخ داد: {exc}"
-                ) from exc
-
-        return dest_dir
+            return await cls._run_qbt_download(dest_dir, list_torrents, add, remove, progress_callback)
 
     @classmethod
     async def _download_qbt_cli(
-            cls,
-            qbt_bin: str,
-            target: str,
-            dest_dir: Path,
-            progress_callback: Callable[[str], None] = None
+            cls, qbt_bin: str, target: str, dest_dir: Path, progress_callback: Callable[[str], None] = None
     ) -> Path:
-        qbt_cfg = cfg.get("qbittorrent") or {}
+        settings = cfg.get("qbittorrent") or {}
         auth_args = []
-        if qbt_cfg.get("webui_url"):
-            auth_args.extend(["--url", qbt_cfg["webui_url"]])
-        if qbt_cfg.get("username"):
-            auth_args.extend(["--username", qbt_cfg["username"]])
-        if qbt_cfg.get("password"):
-            auth_args.extend(["--password", qbt_cfg["password"]])
+        for key, option in (("webui_url", "--url"), ("username", "--username"), ("password", "--password")):
+            if settings.get(key):
+                auth_args.extend([option, settings[key]])
 
-        dest_resolved = str(dest_dir.resolve())
-        dest_key = os.path.normcase(os.path.normpath(dest_resolved)).casefold()
+        async def run(*args):
+            async with managed_process(
+                qbt_bin, "torrent", *args, *auth_args,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            ) as proc:
+                stdout, _ = await proc.communicate()
+            if proc.returncode != 0:
+                raise RuntimeError(f"qbt {args[0]} failed (exit {proc.returncode})")
+            return stdout
 
-        list_cmd = [qbt_bin, "torrent", "list", "--format", "json"] + auth_args
-        before_proc = await asyncio.create_subprocess_exec(
-            *list_cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        before_out, _ = await before_proc.communicate()
-        try:
-            before_items = json.loads(before_out.decode("utf-8", errors="replace"))
-        except Exception:
-            before_items = []
-        before_hashes = {
-            str(item.get("hash", "")).casefold()
-            for item in (before_items if isinstance(before_items, list) else [])
-            if item.get("hash")
-        }
+        async def list_torrents():
+            items = json.loads(await run("list", "--format", "json"))
+            if not isinstance(items, list):
+                raise RuntimeError("Invalid qbt torrent list")
+            return items
 
-        try:
-            is_local_file = Path(target).is_file()
-        except OSError:
-            is_local_file = False
+        async def add():
+            local = target.lower().endswith(".torrent") and Path(target).is_file()
+            await run("add", "file" if local else "url", str(Path(target).resolve()) if local else target,
+                      "--folder", str(dest_dir.resolve()), "--sequential", "--first-last-prio")
 
-        if is_local_file:
-            add_cmd = [
-                          qbt_bin, "torrent", "add", "file",
-                          str(Path(target).resolve()), "--folder", dest_resolved,
-                      ] + auth_args
-        else:
-            add_cmd = [
-                          qbt_bin, "torrent", "add", "url",
-                          target, "--folder", dest_resolved,
-                      ] + auth_args
+        async def remove(torrent_hash, delete_files):
+            flags = ["--with-files"] if delete_files else []
+            await run("delete", torrent_hash, *flags)
 
-        proc = await asyncio.create_subprocess_exec(
-            *add_cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        stdout, _ = await proc.communicate()
-        if proc.returncode != 0:
-            raise RuntimeError(f"qbt error: {stdout.decode('utf-8', errors='replace')}")
-
-        # Torrent has been accepted; never switch to aria2 or another torrent because
-        # that would duplicate the just-submitted download.
-        start_ts = time.time()
-        matched_hash: str | None = None
-        target_torrent: dict | None = None
-        try:
-            while True:
-                await asyncio.sleep(3)
-                l_proc = await asyncio.create_subprocess_exec(
-                    *list_cmd,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                l_out, _ = await l_proc.communicate()
-                try:
-                    torrents = json.loads(l_out.decode("utf-8", errors="replace"))
-                except Exception:
-                    torrents = []
-                if not isinstance(torrents, list):
-                    continue
-
-                if matched_hash:
-                    target_torrent = next(
-                        (
-                            item for item in torrents
-                            if str(item.get("hash", "")).casefold() == matched_hash.casefold()
-                        ),
-                        None,
-                    )
-                else:
-                    candidates = []
-                    for item in torrents:
-                        save_p = str(item.get("save_path", "") or "")
-                        save_key = os.path.normcase(os.path.normpath(save_p)).casefold()
-                        torrent_hash = str(item.get("hash", "")).casefold()
-                        if save_key == dest_key and torrent_hash and torrent_hash not in before_hashes:
-                            candidates.append(item)
-                    if len(candidates) == 1:
-                        target_torrent = candidates[0]
-                        matched_hash = str(target_torrent.get("hash"))
-                    elif len(candidates) > 1:
-                        target_names = {Path(target).name.casefold(), Path(target).stem.casefold()}
-                        named = [
-                            item for item in candidates
-                            if str(item.get("name", "")).casefold() in target_names
-                               or Path(str(item.get("name", ""))).stem.casefold() in target_names
-                        ]
-                        if len(named) == 1:
-                            target_torrent = named[0]
-                            matched_hash = str(target_torrent.get("hash"))
-
-                if not matched_hash:
-                    if time.time() - start_ts > 90:
-                        raise _TorrentAlreadySubmittedError(
-                            "qbt.exe تورنت را ثبت کرد اما شناسه یکتای آن در مسیر اختصاصی این دانلود پیدا نشد؛ "
-                            "برای جلوگیری از دانلود تکراری fallback انجام نشد."
-                        )
-                    continue
-
-                if target_torrent is None:
-                    # Torrent disappeared from the client; caller will validate the staged files.
-                    break
-
-                progress = float(target_torrent.get("progress", 0.0)) * 100.0
-                speed_mb = float(target_torrent.get("dlspeed", 0)) / (1024 * 1024)
-                set_download_file_name(str(target_torrent.get("name") or ""))
-                if progress_callback:
-                    progress_callback(f"{progress:.1f}% | {speed_mb:.2f} MB/s")
-
-                if progress >= 100.0:
-                    del_cmd = [qbt_bin, "torrent", "delete", matched_hash] + auth_args
-                    d_proc = await asyncio.create_subprocess_exec(
-                        *del_cmd,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                    )
-                    await d_proc.communicate()
-                    break
-
-        except _TorrentAlreadySubmittedError:
-            raise
-        except Exception as exc:
-            raise _TorrentAlreadySubmittedError(
-                f"qbt.exe تورنت را ثبت کرده اما هنگام ردیابی همان دانلود خطا رخ داد: {exc}"
-            ) from exc
-
-        return dest_dir
+        return await cls._run_qbt_download(dest_dir, list_torrents, add, remove, progress_callback)
 
     @classmethod
     async def _download_aria2(
@@ -477,26 +330,25 @@ class DownloaderService:
 
         cmd.append(target)
 
-        proc = await asyncio.create_subprocess_exec(
+        async with managed_process(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT
-        )
+        ) as proc:
+            last_err_lines = []
+            while True:
+                line = await proc.stdout.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace").strip()
+                if text:
+                    last_err_lines.append(text)
+                    if len(last_err_lines) > 10:
+                        last_err_lines.pop(0)
+                if ("%" in text or "[#" in text) and progress_callback:
+                    progress_callback(text[:70])
 
-        last_err_lines = []
-        while True:
-            line = await proc.stdout.readline()
-            if not line:
-                break
-            text = line.decode("utf-8", errors="replace").strip()
-            if text:
-                last_err_lines.append(text)
-                if len(last_err_lines) > 10:
-                    last_err_lines.pop(0)
-            if ("%" in text or "[#" in text) and progress_callback:
-                progress_callback(text[:70])
-
-        await proc.wait()
+            await proc.wait()
         if proc.returncode != 0:
             err_detail = " | ".join(last_err_lines[-3:])
             raise RuntimeError(f"Aria2c Exit {proc.returncode}: {err_detail}")

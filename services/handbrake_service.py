@@ -5,6 +5,7 @@ import uuid
 from pathlib import Path
 from typing import Callable
 from core.config_loader import cfg
+from services.process_utils import managed_process
 from services.subtitle_service import SubtitleService
 from services.mkv_service import MKVService
 
@@ -317,26 +318,25 @@ class HandBrakeService:
             # فایل واسط دقیقاً یک ترک زیرنویس دارد؛ انتخاب ترک 1 و Burn-in اجباری است.
             cmd.extend(["--subtitle", "1", "--subtitle-burned=1"])
 
-            proc = await asyncio.create_subprocess_exec(
+            async with managed_process(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT
-            )
+            ) as proc:
+                buffer = ""
+                while True:
+                    chunk = await proc.stdout.read(256)
+                    if not chunk:
+                        break
+                    buffer += chunk.decode("utf-8", errors="replace")
+                    lines = re.split(r"[\r\n]+", buffer)
+                    buffer = lines.pop()
 
-            buffer = ""
-            while True:
-                chunk = await proc.stdout.read(256)
-                if not chunk:
-                    break
-                buffer += chunk.decode("utf-8", errors="replace")
-                lines = re.split(r"[\r\n]+", buffer)
-                buffer = lines.pop()
+                    for line in lines:
+                        if "Encoding:" in line and progress_callback:
+                            progress_callback(line.replace("Encoding:", "").strip())
 
-                for line in lines:
-                    if "Encoding:" in line and progress_callback:
-                        progress_callback(line.replace("Encoding:", "").strip())
-
-            await proc.wait()
+                await proc.wait()
             if proc.returncode != 0:
                 raise RuntimeError(f"HandBrakeCLI exited with code {proc.returncode}")
             if not temp_hb_encoded.is_file() or temp_hb_encoded.stat().st_size <= 0:

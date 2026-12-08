@@ -62,6 +62,7 @@ class AutomationService:
     ALT_SXE_REGEX = re.compile(r"\b(\d{1,2})[xX](\d{1,2})\b")
     SEASON_DIR_REGEX = re.compile(r"^[Ss](?:eason[\s._\-]*)?(\d{1,2})$", re.IGNORECASE)
     ROOT_CATEGORIES = ("Movies", "Series", "Anime")
+    SOURCE_TAG = r"(?:WEB[ ._-]?(?:DL|Rip)|Blu[ ._-]?(?:Ray|Rip)|HDTV)"
     VIDEO_EXTS = {".mkv", ".mp4", ".avi", ".ts", ".mov", ".m4v", ".webm"}
 
     DEFAULT_SERIES_QUALITY_DIRS = (
@@ -213,10 +214,10 @@ class AutomationService:
     @staticmethod
     def detect_source_type(text: str) -> str:
         low = text.lower()
-        if re.search(r"blu[ ._-]?ray|bdrip|brrip", low):
+        if re.search(r"blu[ ._-]?(?:ray|rip)|bdrip|brrip", low):
             return "BluRay"
         if re.search(r"web[ ._-]?rip", low):
-            return "WEBRip"
+            return "WEB-DL"
         if "hdtv" in low:
             return "HDTV"
         return "WEB-DL"
@@ -225,7 +226,7 @@ class AutomationService:
     def format_clean_title(cls, raw_title: str) -> str:
         cleaned = re.sub(r'[<>:"/\\|?*]', "", raw_title).strip()
         cleaned = re.split(
-            r"(?:[\s._-]+(?:[\[(]\s*)?|[\[(]\s*)(?:S\d{1,2}E\d{1,3}|(?:19|20)\d{2}|2160p|1080p|720p|480p|FullHD|WEB-DL|WEBRip|BluRay)\b",
+            r"(?:[\s._-]+(?:[\[(]\s*)?|[\[(]\s*)(?:S\d{1,2}E\d{1,3}|(?:19|20)\d{2}|2160p|1080p|720p|480p|FullHD|WEB[ ._-]?(?:DL|Rip)|Blu[ ._-]?(?:Ray|Rip))\b",
             cleaned,
             maxsplit=1,
             flags=re.IGNORECASE
@@ -397,7 +398,7 @@ class AutomationService:
 
     @classmethod
     def normalize_release_order(cls, stem: str) -> str:
-        source = r"(WEB[ ._-]?DL|WEB[ ._-]?Rip|Blu[ ._-]?Ray|HDTV)"
+        source = rf"({cls.SOURCE_TAG})"
         stem = re.sub(
             rf"(?<![a-z0-9]){source}[. _-]+{cls.QUALITY_TAG.pattern}",
             lambda match: f"{cls.quality_tag_from_name(match[2])}.{cls.detect_source_type(match[1])}",
@@ -438,7 +439,7 @@ class AutomationService:
         release_parts = re.split(r"(?<!\d)(?:19|20)\d{2}(?!\d)", stem, maxsplit=1)
         metadata = release_parts[-1]
         release = re.search(
-            rf"{cls.QUALITY_TAG.pattern}|\b(?:WEB[ ._-]?DL|WEB[ ._-]?Rip|Blu[ ._-]?Ray|HDTV)\b",
+            rf"{cls.QUALITY_TAG.pattern}|(?<![a-z0-9]){cls.SOURCE_TAG}(?![a-z0-9])",
             metadata,
             flags=re.IGNORECASE,
         )
@@ -467,7 +468,7 @@ class AutomationService:
             separator = r"[.-]" if stem != video_path.stem else "-"
             group = re.search(rf"(?<=[a-z0-9.]){separator}([a-z][a-z0-9]*)$", metadata, re.I)
             if group and group[1].casefold() not in {network.casefold(), audio.casefold()} and not re.fullmatch(
-                r"DL|Rip|Ray|HD|FHD|FullHD|WEBRip|BluRay|HDTV|[xh]26[45]|HEVC|AVC",
+                r"DL|Rip|Ray|HD|FHD|FullHD|WEBRip|BluRip|BluRay|HDTV|[xh]26[45]|HEVC|AVC",
                 group[1], re.I,
             ):
                 encoder = group[1]
@@ -533,7 +534,7 @@ class AutomationService:
         if f_low == "fullhd" and not quality:
             quality = "1080p"
         custom_tag = cls.QUALITY_TAG.sub("", folder_name)
-        custom_tag = re.sub(r"WEB[ ._-]?(?:DL|Rip)|Blu[ ._-]?Ray|HDTV", "", custom_tag, flags=re.I)
+        custom_tag = re.sub(cls.SOURCE_TAG, "", custom_tag, flags=re.I)
         custom_parts = [
             part for part in re.split(r"[-._\s]+", custom_tag)
             if part and part.casefold() != "ebtv" and not cls.SEASON_DIR_REGEX.fullmatch(part)

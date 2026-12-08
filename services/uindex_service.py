@@ -1,6 +1,8 @@
+import asyncio
 import time
 
 from bs4 import BeautifulSoup
+from patchright.async_api import Error as BrowserError
 from patchright.async_api import async_playwright
 from patchright.async_api import TimeoutError as BrowserTimeoutError
 
@@ -9,6 +11,17 @@ from core.proxy_manager import ProxyManager
 
 
 URL = "https://uindex.org/search.php?c=2"
+CHALLENGE_WAIT = 30
+
+# Read both signals from the same document, even across automatic redirects.
+READ_LISTING = """root => {
+    const doc = root.ownerDocument;
+    const table = doc.readyState === 'loading' ? null : root.querySelector('table.sr-table');
+    const challenge = !!root.querySelector(
+        "#challenge-form, #challenge-running, iframe[src*='challenges.cloudflare.com/']"
+    ) || /just a moment|security verification/i.test(doc.title);
+    return [table?.outerHTML, challenge];
+}"""
 
 
 def parse_listing(table):
@@ -44,6 +57,37 @@ class UIndexMonitor:
             self.driver = self.context = self.page = None
             self.pending = False
 
+    async def _wait_for_listing(self):
+        root = self.page.locator("html")
+        deadline = time.monotonic() + 10
+        saw_challenge = False
+        while True:
+            try:
+                html, challenge = await root.evaluate(READ_LISTING, timeout=2000)
+            except BrowserError as exc:
+                # The document can be replaced between locating and evaluating the root.
+                transient = isinstance(exc, BrowserTimeoutError) or any(
+                    msg in str(exc).lower() for msg in (
+                        "execution context was destroyed", "cannot find context with specified id",
+                        "element is not attached", "frame was detached", "page is navigating",
+                    )
+                )
+                if not transient or self.page.is_closed() or time.monotonic() >= deadline:
+                    raise
+            else:
+                if html:
+                    return BeautifulSoup(html, "html.parser").select_one("table.sr-table")
+                now = time.monotonic()
+                if challenge and not saw_challenge:
+                    saw_challenge = True
+                    deadline = now + CHALLENGE_WAIT
+                if challenge and (self.pending or now >= deadline):
+                    return None
+                if now >= deadline:
+                    self.pending = False
+                    raise RuntimeError("جدول سریال‌های UIndex در صفحه پیدا نشد.")
+            await asyncio.sleep(min(0.5, max(0, deadline - time.monotonic())))
+
     async def fetch(self, notify, *, force=False):
         if not force and not self.pending and time.monotonic() < self.next_check:
             return self.releases
@@ -61,22 +105,12 @@ class UIndexMonitor:
             self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
         if not self.pending:
             await self.page.goto(URL, wait_until="domcontentloaded", timeout=45000)
-        try:
-            await self.page.locator("table.sr-table").first.wait_for(state="attached", timeout=10000)
-        except BrowserTimeoutError:
-            pass  # Inspect the current document after allowing automatic redirects to finish.
-        soup = BeautifulSoup(await self.page.content(), "html.parser")
-        table = soup.select_one("table.sr-table")
+        table = await self._wait_for_listing()
         if table is None:
-            challenge = soup.select_one("#challenge-form, #challenge-running, iframe[src*='challenges.cloudflare.com/']")
-            title = soup.title.get_text(strip=True).lower() if soup.title else ""
-            if challenge or "just a moment" in title or "security verification" in title:
-                if not self.pending:
-                    await notify("برای ادامه پایش UIndex، تأیید Cloudflare را در پنجره مرورگر UIndex روی دستگاه ربات انجام دهید.")
-                self.pending = True
-                return []
-            self.pending = False
-            raise RuntimeError("جدول سریال‌های UIndex در صفحه پیدا نشد.")
+            if not self.pending:
+                await notify("پس از ۳۰ ثانیه، تأیید خودکار Cloudflare انجام نشد. برای ادامه پایش UIndex، تأیید را در پنجره مرورگر UIndex روی دستگاه ربات انجام دهید.")
+            self.pending = True
+            return []
         self.pending = False
         self.releases = parse_listing(table)
         self.next_check = time.monotonic() + 600

@@ -8,6 +8,8 @@ from urllib.parse import quote, unquote, urlsplit
 from core.config_loader import cfg
 from services.cuteftp_worker import (
     sync_upload_cuteftp,
+    sync_rename_remote_file,
+    _safe_ftp_entry_name,
     sync_download_episode_files,
     sync_download_movie_files,
     sync_download_subtitle,
@@ -229,6 +231,99 @@ class CuteFTPService:
         return clean_path if clean_path.startswith("/") else "/" + clean_path
 
     @classmethod
+    def _public_url_paths(cls, parsed, servers: list[dict]):
+        incoming_host = str(parsed.hostname or "").casefold()
+        try:
+            incoming_port = parsed.port or (443 if parsed.scheme.casefold() == "https" else 80)
+        except ValueError:
+            return
+        incoming_path = unquote(parsed.path or "/").rstrip("/") or "/"
+
+        for server in servers:
+            base_url = str(
+                server.get("base_download_url")
+                or server.get("public_base_url")
+                or ""
+            ).strip().rstrip("/")
+            if ("dl.example.com" in base_url or not base_url) and str(server.get("username") or "").startswith("@"):
+                base_url = f"https://{str(server['username']).lstrip('@')}"
+            if not base_url:
+                continue
+            if "://" not in base_url:
+                base_url = "https://" + base_url
+
+            base = urlsplit(base_url)
+            try:
+                base_port = base.port or (443 if base.scheme.casefold() == "https" else 80)
+            except ValueError:
+                continue
+            if str(base.hostname or "").casefold() != incoming_host or base_port != incoming_port:
+                continue
+
+            base_path = unquote(base.path or "").rstrip("/")
+            if base_path and incoming_path != base_path and not incoming_path.startswith(base_path + "/"):
+                continue
+            public_path = incoming_path[len(base_path):] if base_path else incoming_path
+            public_path = public_path or "/"
+
+            configured_remote_root = cls._normalize_remote_path(
+                str(server.get("remote_base_dir") or "/English/Movies")
+            )
+            ftp_public_prefix = ""
+            for prefix in ("/public_html", "/www", "/htdocs"):
+                if (
+                    configured_remote_root.casefold() == prefix
+                    or configured_remote_root.casefold().startswith(prefix.casefold() + "/")
+                ):
+                    ftp_public_prefix = prefix
+                    break
+
+            # build_public_url() publishes the complete /English/... path and
+            # only hides the hosting root (/public_html, /www or /htdocs).
+            # Restore that hosting root without assuming the server's default
+            # remote_base_dir is the same category as the supplied folder.
+            yield server, ftp_public_prefix + public_path
+
+    @classmethod
+    def resolve_public_file(cls, url: str) -> dict | None:
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            return None
+        if (parsed.scheme not in ("http", "https") or parsed.username is not None
+                or not parsed.hostname or parsed.path.endswith("/")
+                or re.search(r"%2f|%5c", parsed.path, re.I)):
+            return None
+        matches = list(cls._public_url_paths(parsed, cls.get_servers()))
+        if len(matches) != 1:
+            return None
+        server, path = matches[0]
+        parts = path.split("/")[1:]
+        if (not parts or not Path(parts[-1]).suffix or "\ufffd" in path
+                or any(not _safe_ftp_entry_name(part) for part in parts)
+                or parts[-1].casefold() in {"index.html", "index.htm", "index.php", "default.htm"}):
+            return None
+        return {"server_id": server["id"], "server_name": server["name"], "path": path}
+
+    @classmethod
+    async def rename_public_file(cls, target: dict, new_name: str) -> str:
+        server = cls.get_server_by_id(target["server_id"])
+        if not server:
+            raise ValueError("سرور در دسترس نیست. لینک را دوباره بفرستید.")
+        directory, _, old_name = target["path"].rpartition("/")
+        if not _safe_ftp_entry_name(new_name):
+            raise ValueError("فقط نام فایل را بدون مسیر و نویسه‌های غیرمجاز بفرستید.")
+        suffix = Path(old_name).suffix
+        if not new_name.casefold().endswith(suffix.casefold()):
+            new_name += suffix
+        if new_name == old_name:
+            raise ValueError("نام جدید با نام فعلی یکسان است.")
+        if len(new_name.encode("utf-8")) > 255:
+            raise ValueError("نام فایل بیش از حد طولانی است.")
+        await asyncio.to_thread(sync_rename_remote_file, directory or "/", old_name, new_name, server)
+        return cls.build_public_url(server, f"{directory}/{new_name}")
+
+    @classmethod
     def _folder_reference_candidates(cls, reference: str) -> list[tuple[dict, str]]:
         raw = str(reference or "").strip()
         if not raw:
@@ -241,8 +336,8 @@ class CuteFTPService:
         parsed = urlsplit(raw)
         candidates: list[tuple[dict, str]] = []
 
-        def add_candidate(server: dict, remote_path: str):
-            decoded = unquote(str(remote_path or "")).replace("\\", "/")
+        def add_candidate(server: dict, remote_path: str, *, decoded_path: bool = False):
+            decoded = (remote_path if decoded_path else unquote(remote_path)).replace("\\", "/")
             parts = [part for part in decoded.split("/") if part]
             if not parts or any(part in (".", "..") for part in parts):
                 return
@@ -278,57 +373,8 @@ class CuteFTPService:
                 ):
                     add_candidate(server, parsed.path)
         elif parsed.scheme.casefold() in ("http", "https"):
-            incoming_host = str(parsed.hostname or "").casefold()
-            try:
-                incoming_port = parsed.port or (443 if parsed.scheme.casefold() == "https" else 80)
-            except ValueError:
-                incoming_port = 443 if parsed.scheme.casefold() == "https" else 80
-            incoming_path = unquote(parsed.path or "/").rstrip("/") or "/"
-
-            for server in servers:
-                base_url = str(
-                    server.get("base_download_url")
-                    or server.get("public_base_url")
-                    or ""
-                ).strip().rstrip("/")
-                if ("dl.example.com" in base_url or not base_url) and str(server.get("username") or "").startswith("@"):
-                    base_url = f"https://{str(server['username']).lstrip('@')}"
-                if not base_url:
-                    continue
-                if "://" not in base_url:
-                    base_url = "https://" + base_url
-
-                base = urlsplit(base_url)
-                try:
-                    base_port = base.port or (443 if base.scheme.casefold() == "https" else 80)
-                except ValueError:
-                    continue
-                if str(base.hostname or "").casefold() != incoming_host or base_port != incoming_port:
-                    continue
-
-                base_path = unquote(base.path or "").rstrip("/")
-                if base_path and incoming_path != base_path and not incoming_path.startswith(base_path + "/"):
-                    continue
-                public_path = incoming_path[len(base_path):] if base_path else incoming_path
-                public_path = public_path or "/"
-
-                configured_remote_root = cls._normalize_remote_path(
-                    str(server.get("remote_base_dir") or "/English/Movies")
-                )
-                ftp_public_prefix = ""
-                for prefix in ("/public_html", "/www", "/htdocs"):
-                    if (
-                        configured_remote_root.casefold() == prefix
-                        or configured_remote_root.casefold().startswith(prefix.casefold() + "/")
-                    ):
-                        ftp_public_prefix = prefix
-                        break
-
-                # build_public_url() publishes the complete /English/... path and
-                # only hides the hosting root (/public_html, /www or /htdocs).
-                # Restore that hosting root without assuming the server's default
-                # remote_base_dir is the same category as the supplied folder.
-                add_candidate(server, ftp_public_prefix.rstrip("/") + public_path)
+            for server, path in cls._public_url_paths(parsed, servers):
+                add_candidate(server, path, decoded_path=True)
         elif not parsed.scheme and raw.startswith("/"):
             for server in servers:
                 add_candidate(server, raw)

@@ -22,7 +22,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from core.config_loader import cfg
 from services.monitor_subtitles import (
     SUBTITLE_SITES, SubtitleAccessRequired, download_subtitle_video,
-    notification_episode, select_subtitle_video,
+    is_series_url, notification_episode, select_subtitle_videos,
 )
 
 
@@ -422,7 +422,7 @@ class SiteMonitorService:
             and parsed.netloc == configured.netloc and not parsed.username and not parsed.password
         )
 
-    async def resolve_subtitle_download(self, site_key: str, post_url: str, season: int, episode: int):
+    async def resolve_subtitle_downloads(self, site_key: str, post_url: str, season: int, episode: int, count: int):
         if not self.is_subtitle_site_url(site_key, post_url):
             raise RuntimeError("دامنه اعلان با تنظیم فعلی سایت هماهنگ نیست. یک اعلان تازه بگیرید.")
         if not await self.ensure_real_browser_open() or self._browser_context is None:
@@ -439,12 +439,12 @@ class SiteMonitorService:
                 raise SubtitleAccessRequired("سایت تأیید دستی مرورگر می‌خواهد.", post_url)
             if response and response.status >= 400:
                 raise RuntimeError(f"صفحه دانلود پاسخ HTTP {response.status} برگرداند.")
-            video, purchase_url = select_subtitle_video(site_key, page_html, page.url, season, episode)
+            videos, purchase_url = select_subtitle_videos(site_key, page_html, page.url, season, episode, count)
             download = partial(
                 download_subtitle_video, context, referer=page.url,
                 user_agent=await page.evaluate("navigator.userAgent"), purchase_url=purchase_url,
             )
-            return video, download
+            return videos, download
         finally:
             await page.close()
 
@@ -1023,17 +1023,39 @@ class SiteMonitorService:
         return "\n".join(lines)
 
     @staticmethod
-    def _build_post_kb(post: dict) -> InlineKeyboardMarkup:
+    def subtitle_keyboard(site_key: str, url: str, season: int, episode: int, start: int = 0) -> InlineKeyboardMarkup:
         builder = InlineKeyboardBuilder()
-        builder.row(InlineKeyboardButton(text="🌐 باز کردن لینک پست", url=post["url"]))
+        builder.row(InlineKeyboardButton(text="🌐 باز کردن لینک پست", url=url))
+        key = f"{site_key}:{season}:{episode}"
+        if not start:
+            builder.row(InlineKeyboardButton(text="📤 استخراج خودکار زیرنویس", callback_data=f"mon:sub:{key}"))
+            if is_series_url(url) and episode != 1:
+                builder.row(InlineKeyboardButton(
+                    text="📚 استخراج زیرنویس چند قسمت آخر", callback_data=f"mon:subpick:{key}:2",
+                ))
+        else:
+            limit = episode or 9999
+            page_size = 9
+            choices = [
+                InlineKeyboardButton(text=f"{n} قسمت آخر", callback_data=f"mon:sub:{key}:{n}")
+                for n in range(start, min(start + page_size, limit + 1))
+            ]
+            builder.row(*choices, width=3)
+            nav = []
+            for label, offset in (("قبلی", -page_size), ("بعدی", page_size)):
+                if 2 <= start + offset <= limit:
+                    nav.append(InlineKeyboardButton(text=label, callback_data=f"mon:subpick:{key}:{start + offset}"))
+            builder.row(*nav, InlineKeyboardButton(text="↩️ بازگشت", callback_data=f"mon:subpick:{key}:0"))
+        return builder.as_markup()
+
+    @staticmethod
+    def _build_post_kb(post: dict) -> InlineKeyboardMarkup:
         site_key = post.get("site_key")
         if site_key in SUBTITLE_SITES:
             season, episode = notification_episode(post.get("details", ""))
-            builder.row(InlineKeyboardButton(
-                text="📤 استخراج خودکار زیرنویس",
-                callback_data=f"mon:sub:{site_key}:{season}:{episode}",
-            ))
-            return builder.as_markup()
+            return SiteMonitorService.subtitle_keyboard(site_key, post["url"], season, episode)
+        builder = InlineKeyboardBuilder()
+        builder.row(InlineKeyboardButton(text="🌐 باز کردن لینک پست", url=post["url"]))
         safe_title = post["title"][:35].replace(":", "").replace("/", " ")
         # Telegram limits callback_data to 64 UTF-8 bytes, including the prefix.
         safe_title = safe_title.encode("utf-8")[:64 - len("qmkdir:")].decode("utf-8", errors="ignore")

@@ -1476,14 +1476,13 @@ class EZTVTrackerService:
             for quality, names in configured_candidates.items()
         }
 
+        # The season's folders identify expected outputs even before this episode is encoded.
+        hard_folders = {
+            key for key in actual_name_map if key == "hardsub" or key.endswith("-hardsub")
+        }
         output_names = {
-            name.casefold(): name
-            for name in list(local_name_map.values()) + list(remote_name_map.values())
-            if (
-                "softsub" in name.casefold()
-                or name.casefold() == "hardsub"
-                or name.casefold().endswith("-hardsub")
-            )
+            key: name for key, name in actual_name_map.items()
+            if "softsub" in key or key in hard_folders
         }
         soft_local = False
         soft_remote = False
@@ -1509,12 +1508,10 @@ class EZTVTrackerService:
                     episode,
                 )
 
-            is_soft = "softsub" in folded or folded == "softsub"
-            is_hard = folded == "hardsub" or folded.endswith("-hardsub")
-            if is_soft:
+            if "softsub" in folded:
                 soft_local = soft_local or bool(local_files)
                 soft_remote = soft_remote or bool(remote_files)
-            if is_hard:
+            if folded in hard_folders:
                 hard_local = hard_local or bool(local_files)
                 hard_remote = hard_remote or bool(remote_files)
 
@@ -1523,6 +1520,13 @@ class EZTVTrackerService:
         required_outputs = self.get_config().get("required_outputs", ["softsub", "hardsub"])
         if not isinstance(required_outputs, list):
             required_outputs = ["softsub", "hardsub"]
+        # A failed listing cannot rule out a HardSub folder on another server.
+        remote_checked = bool(remote_root_info.get("checked", False))
+        remote_unavailable = list(remote_root_info.get("unavailable_servers", []) or [])
+        if not hard_folders and remote_checked and not remote_unavailable:
+            required_outputs = [
+                item for item in required_outputs if str(item).casefold() != "hardsub"
+            ]
 
         all_raw = bool(configured_presence) and all(configured_presence.values())
         any_raw = any(detail["present"] for detail in quality_folders.values())
@@ -1553,8 +1557,8 @@ class EZTVTrackerService:
             "hardsub": hard_present,
             "hardsub_local": hard_local,
             "hardsub_remote": hard_remote,
-            "remote_checked": bool(remote_root_info.get("checked", False)),
-            "remote_unavailable": list(remote_root_info.get("unavailable_servers", []) or []),
+            "remote_checked": remote_checked,
+            "remote_unavailable": remote_unavailable,
             "required_outputs": required_outputs,
             "complete": all_raw and outputs_ok,
         }

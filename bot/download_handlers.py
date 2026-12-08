@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import html
 import logging
 import math
@@ -29,7 +30,7 @@ from services.eztv_tracker_service import eztv_tracker_service
 from services.subtitle_service import SubtitleService
 from services.mkv_service import MKVService
 from services.monitor_service import monitor_service
-from services.monitor_subtitles import SubtitleAccessRequired
+from services.monitor_subtitles import SubtitleAccessRequired, is_series_url
 from services.nyaa_release import AUDIO_MISMATCH, audio_matches, episode_and_metadata
 from services.automation_service import AutomationService
 from services.cuteftp_service import CuteFTPService
@@ -52,6 +53,7 @@ if "_ACTIVE_FULLHD_BATCH_MONITORS" not in globals():
 
 class DownloadStates(StatesGroup):
     waiting_direct_link = State()
+    waiting_remote_name = State()
     browsing_download_folder = State()
     waiting_new_dl_subfolder_name = State()
     waiting_link_for_sub_extract = State()
@@ -431,6 +433,42 @@ async def _register_named_movie_sources(
     )
 
 
+async def _retry_video_transfer(operation, source: Path, target: Path) -> None:
+    for delay in (0.5, 1, 2, 4, 4, 4, None):
+        try:
+            await asyncio.to_thread(operation, source, target)
+            return
+        except OSError as exc:
+            if getattr(exc, "winerror", None) not in (32, 33) or delay is None:
+                raise
+            logging.info("Video locked, retrying transfer in %ss: %s", delay, source)
+            await asyncio.sleep(delay)
+
+
+async def _publish_staged_video(source: Path, target: Path) -> None:
+    # shutil.move falls back to copy + unlink even for a temporary sharing
+    # violation. A failed unlink then reports failure after a successful copy.
+    try:
+        await _retry_video_transfer(Path.rename, source, target)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV and getattr(exc, "winerror", None) != 17:
+            raise
+
+    # Across volumes publish only a complete copy. Staging cleanup owns the original.
+    with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".part", delete=False) as tmp:
+        temporary = Path(tmp.name)
+    try:
+        await _retry_video_transfer(shutil.copy2, source, temporary)
+        await _retry_video_transfer(Path.rename, temporary, target)
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            logging.warning("Could not remove incomplete transfer: %s", temporary)
+        raise
+
+
 async def _smart_download_pipeline_job(
     bot: Bot,
     chat_id: int,
@@ -451,6 +489,7 @@ async def _smart_download_pipeline_job(
     staging_dir.mkdir(parents=True, exist_ok=True)
     set_download_work_dir(staging_dir)
     new_videos: list[Path] = []
+    failed_transfer = None
 
     try:
         if telegram_file_id:
@@ -545,7 +584,9 @@ async def _smart_download_pipeline_job(
                 quarantine_dir.mkdir(parents=True, exist_ok=True)
                 for item in staged_videos:
                     if item.exists():
-                        shutil.move(str(item), str(quarantine_dir / item.name))
+                        failed_transfer = item
+                        await _publish_staged_video(item, quarantine_dir / item.name)
+                        failed_transfer = None
                 raise RuntimeError(
                     f"{reason}. "
                     f"فایل‌ها برای بررسی در {quarantine_dir} نگه داشته شدند."
@@ -566,7 +607,9 @@ async def _smart_download_pipeline_job(
                     f"{source_video.stem}__{uuid.uuid4().hex[:6]}{source_video.suffix}"
                 )
 
-            shutil.move(str(source_video), str(target_video))
+            failed_transfer = source_video
+            await _publish_staged_video(source_video, target_video)
+            failed_transfer = None
             new_videos.append(target_video.resolve())
             if not automated_background:
                 eztv_tracker_service.record_manual_video(target_video)
@@ -588,9 +631,18 @@ async def _smart_download_pipeline_job(
             except Exception:
                 logging.exception("Could not record downloaded media file")
 
+    except OSError as exc:
+        if failed_transfer is None:
+            raise
+        raise RuntimeError(
+            f"دانلود کامل شد اما انتقال ناموفق بود. پوشهٔ فایل: {staging_dir} — {exc}"
+        ) from exc
     finally:
         set_download_work_dir(None)
-        shutil.rmtree(staging_dir, ignore_errors=True)
+        if failed_transfer is None:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        else:
+            set_download_file_name(failed_transfer.name)
 
     if not new_videos:
         logging.info("Download contained no new video files in %s", dest_dir)
@@ -1791,6 +1843,7 @@ async def cb_direct_dl(call: CallbackQuery, state: FSMContext):
     await call.message.edit_text(
         "📥 **دانلود هوشمند فیلم یا سریال (تکی و گروهی Batch)**\n\n"
         "🔗 لطفاً **یک یا چند لینک (مستقیم، Magnet، Mega.nz، Google Drive، FileQ)** را ارسال کنید:\n"
+        "• برای تغییر نام روی سرور مقصد، لینک کامل یک فایل از همان سرور را بفرستید.\n"
         "• برای **دانلود گروهی (Batch)**، بین هر لینک یک خط فاصله بگذارید.\n"
         "• برای FileQ، اگر سایت تأیید خواست، آن را در مرورگر دستگاهی که ربات روی آن اجرا می‌شود انجام دهید.\n"
         "• پس از دانلود، اگر فایل زیپ باشد خودکار خارج می‌شود، نام آن از روی قسمت‌های قبلی سرور کپی (یا استانداردسازی) شده و در همان پوشه در سرور آپلود می‌گردد:",
@@ -1824,7 +1877,47 @@ async def handle_direct_link_input(message: Message, state: FSMContext):
         return await message.answer("⚠️ لطفاً لینک یا فایل `.torrent` ارسال کنید:")
 
     await state.clear()
-    await _show_link_purpose_prompt(message, targets)
+    await _route_link_input(message, state, targets)
+
+
+async def _route_link_input(message: Message, state: FSMContext, targets: list[str]):
+    target = CuteFTPService.resolve_public_file(targets[0]) if len(targets) == 1 else None
+    if not target:
+        return await _show_link_purpose_prompt(message, targets)
+
+    directory, _, name = target["path"].rpartition("/")
+    await state.update_data(remote_rename=target)
+    await state.set_state(DownloadStates.waiting_remote_name)
+    kb = InlineKeyboardBuilder()
+    kb.button(text="لغو تغییر نام", callback_data="menu:home")
+    await message.answer(
+        f"✏️ تغییر نام روی <b>{html.escape(target['server_name'])}</b>\n"
+        f"📂 <code>{html.escape(directory or '/')}</code>\n"
+        f"نام فعلی:\n<code>{html.escape(name)}</code>\n\n"
+        f"نام جدید را بدون مسیر بفرستید. پسوند <code>{html.escape(Path(name).suffix)}</code> حفظ می‌شود.",
+        parse_mode="HTML", reply_markup=kb.as_markup(),
+    )
+
+
+@router.message(DownloadStates.waiting_remote_name)
+async def handle_remote_name(message: Message, state: FSMContext):
+    target = (await state.get_data()).get("remote_rename")
+    if not target:
+        await state.clear()
+        return await message.answer("لطفاً لینک فایل را دوباره بفرستید.", reply_markup=main_menu_kb())
+    try:
+        url = await CuteFTPService.rename_public_file(target, (message.text or "").strip())
+    except (ValueError, FileExistsError) as exc:
+        return await message.answer(f"⚠️ {exc}", parse_mode=None)
+    except FileNotFoundError:
+        result = "⚠️ فایل روی سرور پیدا نشد. لینک را بررسی کنید."
+    except Exception:
+        logging.exception("Remote rename failed on %s", target["server_id"])
+        result = "⚠️ تغییر نام از سرور تأیید نشد. مسیر فایل و دسترسی FTP را بررسی کنید."
+    else:
+        result = f"✅ نام فایل روی سرور تغییر کرد.\nلینک جدید:\n{url}"
+    await state.clear()
+    await message.answer(result, parse_mode=None, reply_markup=main_menu_kb())
 
 
 @router.callback_query(DownloadStates.browsing_download_folder, F.data.startswith("dlnav:page:"))
@@ -2216,18 +2309,54 @@ async def _download_and_extract_subs_job(
             pass
 
 
-async def _monitor_subtitle_job(bot, chat_id, site_key, post_url, season, episode, progress_callback=None):
+async def _monitor_subtitle_job(bot, chat_id, site_key, post_url, season, episode, count=1, progress_callback=None):
     try:
         if progress_callback:
             progress_callback("در حال بررسی حجم نسخه‌های سافت‌ساب در سایت...")
-        video, download = await monitor_service.resolve_subtitle_download(site_key, post_url, season, episode)
-        if progress_callback:
-            label = f"S{video.season:02}E{video.episode:02} • " if video.episode else ""
-            progress_callback(f"{label}{video.size / 1024 ** 2:.0f} MB • شروع دانلود")
-        temp_dir = Path(tempfile.mkdtemp(prefix="SubExtract_", dir=cfg.data_dir))
-        return await _download_and_extract_subs_job(
-            bot, chat_id, video.url, temp_dir, progress_callback, download_video=download,
+        videos, download = await monitor_service.resolve_subtitle_downloads(
+            site_key, post_url, season, episode, count,
         )
+        results = []
+        failed = []
+        for index, (number, video) in enumerate(videos.items(), 1):
+            if video is None:
+                failed.append(number)
+                continue
+            label = f"S{video.season:02}E{number:02} • " if number else ""
+            if count > 1:
+                label = f"{index}/{len(videos)} • {label}"
+
+            def report(message, prefix=label):
+                progress_callback(prefix + message)
+
+            if progress_callback:
+                report(f"{video.size / 1024 ** 2:.0f} MB • شروع دانلود")
+            try:
+                temp_dir = Path(tempfile.mkdtemp(prefix="SubExtract_", dir=cfg.data_dir))
+                files = await _download_and_extract_subs_job(
+                    bot, chat_id, video.url, temp_dir, report if progress_callback else None,
+                    download_video=download,
+                )
+            except SubtitleAccessRequired:
+                raise
+            except Exception:
+                if count == 1:
+                    raise
+                logging.exception("Subtitle extraction failed for %s %s", site_key, label)
+                files = []
+            if not files:
+                failed.append(number)
+            results.extend(files)
+        if count > 1:
+            summary = f"از {len(videos)} قسمت این فصل، زیرنویس {len(videos) - len(failed)} قسمت ارسال شد."
+            if failed:
+                summary += "\nقسمت‌های بدون خروجی: " + "، ".join(map(str, failed[:50]))
+                if len(failed) > 50:
+                    summary += " …"
+            if not results:
+                raise RuntimeError(summary)
+            await bot.send_message(chat_id, summary)
+        return results
     except SubtitleAccessRequired as exc:
         keyboard = InlineKeyboardBuilder()
         if exc.purchase_url != exc.url and monitor_service.is_subtitle_site_url(site_key, exc.url):
@@ -2255,14 +2384,18 @@ async def _monitor_subtitle_job(bot, chat_id, site_key, post_url, season, episod
 
 
 @router.callback_query(F.data.startswith("mon:sub:"))
+@router.callback_query(F.data.startswith("mon:subpick:"))
 async def cb_monitor_extract_subtitles(call: CallbackQuery):
     if not is_admin(call.from_user.id) or not isinstance(call.message, Message):
         return await call.answer("این عملیات در دسترس نیست.", show_alert=True)
     parts = call.data.split(":")
-    if len(parts) != 5 or any(not re.fullmatch(r"[0-9]{1,4}", value) for value in parts[3:]):
+    picking = parts[1] == "subpick"
+    if len(parts) not in (5, 6) or (picking and len(parts) != 6) or any(
+        not re.fullmatch(r"[0-9]{1,4}", value) for value in parts[3:]
+    ):
         return await call.answer("درخواست استخراج نامعتبر است.", show_alert=True)
     site_key = parts[2]
-    season, episode = map(int, parts[3:])
+    season, episode = map(int, parts[3:5])
     markup = call.message.reply_markup
     post_url = ""
     if markup:
@@ -2270,18 +2403,35 @@ async def cb_monitor_extract_subtitles(call: CallbackQuery):
     if not monitor_service.is_subtitle_site_url(site_key, post_url):
         return await call.answer("لینک این اعلان معتبر نیست. از یک اعلان تازه استفاده کنید.", show_alert=True)
 
-    args = (call.bot, call.message.chat.id, site_key, post_url, season, episode)
+    count = int(parts[5]) if len(parts) == 6 else 1
+    if len(parts) == 6 and (
+        not is_series_url(post_url) or not (2 <= count <= (episode or 9999) or (picking and count == 0))
+    ):
+        return await call.answer("تعداد قسمت‌ها معتبر نیست.", show_alert=True)
+    if picking:
+        await call.answer("تعداد قسمت‌های آخر همین فصل را انتخاب کنید." if count else None)
+        return await call.message.edit_reply_markup(
+            reply_markup=monitor_service.subtitle_keyboard(site_key, post_url, season, episode, count),
+        )
+
+    args = (call.bot, call.message.chat.id, site_key, post_url, season, episode, count)
     if any(
         task.func is _monitor_subtitle_job and task.args == args and not task.is_finished
         for task in queue_engine.tasks.values()
     ):
         return await call.answer("استخراج این عنوان در صف است یا در حال اجراست.")
     site_name = monitor_service.DEFAULT_SITES[site_key]["title"]
+    if count > 1:
+        site_name += f" • {count} قسمت آخر"
     task = await queue_engine.add_task(
         "download", f"استخراج خودکار زیرنویس {site_name}", _monitor_subtitle_job, *args,
         notify_completion=False,
     )
     await call.answer(f"استخراج زیرنویس در صف قرار گرفت ({task.task_id}).")
+    if count > 1:
+        await call.message.edit_reply_markup(
+            reply_markup=monitor_service.subtitle_keyboard(site_key, post_url, season, episode),
+        )
 
 
 @router.callback_query(F.data == "extmode:link")
@@ -2646,4 +2796,4 @@ async def catch_direct_links_in_chat(message: Message, state: FSMContext):
     targets = _extract_batch_links(message.text or "")
     if not targets:
         return
-    await _show_link_purpose_prompt(message, targets)
+    await _route_link_input(message, state, targets)

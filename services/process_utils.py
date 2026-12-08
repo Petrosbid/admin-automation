@@ -1,47 +1,33 @@
-
 import asyncio
+from contextlib import asynccontextmanager, suppress
 
 
-async def terminate_process(proc, timeout: int = 5):
-    """
-    توقف امن یک subprocess.
-    ابتدا terminate و در صورت پاسخ ندادن kill اجرا می‌شود.
-    """
-    if proc is None or proc.returncode is not None:
-        return
-
-    try:
-        proc.terminate()
-    except ProcessLookupError:
-        return
-    except Exception:
-        pass
-
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=timeout)
-
-    except asyncio.TimeoutError:
-        try:
+async def _kill_and_reap(proc):
+    if proc.returncode is None:
+        with suppress(ProcessLookupError):
             proc.kill()
-        except ProcessLookupError:
-            pass
-        except Exception:
-            pass
-
-        try:
-            await proc.wait()
-        except Exception:
-            pass
+    # Drain redirected pipes too. A full, paused pipe can block wait().
+    await proc.communicate()
 
 
-async def communicate_cancellable(proc):
-    """
-    دریافت خروجی subprocess با پشتیبانی از لغو عملیات.
-    در صورت Cancel شدن task، پردازش فرزند نیز متوقف می‌شود.
-    """
+@asynccontextmanager
+async def managed_process(*cmd, **kwargs):
+    """Keep the child owned until it exits, including cancellation during spawn."""
+    spawn = asyncio.create_task(asyncio.create_subprocess_exec(*cmd, **kwargs))
     try:
-        return await proc.communicate()
-
+        proc = await asyncio.shield(spawn)
     except asyncio.CancelledError:
-        await terminate_process(proc)
+        # The OS may already have launched the child before we get its handle.
+        try:
+            proc = await spawn
+        except Exception:
+            pass  # Spawn failed. Preserve the cancellation for the caller.
+        else:
+            await _kill_and_reap(proc)
         raise
+
+    try:
+        yield proc
+    finally:
+        if proc.returncode is None:
+            await _kill_and_reap(proc)

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Callable
 
 from core.config_loader import cfg
+from services.process_utils import managed_process
 from services.subtitle_service import SubtitleService
 
 
@@ -134,12 +135,12 @@ class MKVService:
             "-of", "json",
             str(video_path),
         ]
-        proc = await asyncio.create_subprocess_exec(
+        async with managed_process(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await proc.communicate()
+        ) as proc:
+            stdout, stderr = await proc.communicate()
         if proc.returncode != 0:
             details = stderr.decode("utf-8", errors="replace")[-2400:]
             raise RuntimeError(
@@ -201,12 +202,12 @@ class MKVService:
             "-of", "json",
             str(video_path),
         ]
-        proc = await asyncio.create_subprocess_exec(
+        async with managed_process(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await proc.communicate()
+        ) as proc:
+            stdout, stderr = await proc.communicate()
         if proc.returncode != 0:
             details = stderr.decode("utf-8", errors="replace")[-2400:]
             raise RuntimeError(
@@ -258,12 +259,12 @@ class MKVService:
             "-f", "srt",
             "-",
         ]
-        proc = await asyncio.create_subprocess_exec(
+        async with managed_process(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await proc.communicate()
+        ) as proc:
+            stdout, stderr = await proc.communicate()
         decoded = stdout.decode("utf-8-sig", errors="replace")
         if proc.returncode != 0:
             details = stderr.decode("utf-8", errors="replace")[-1800:]
@@ -532,12 +533,12 @@ class MKVService:
             "-of", "json",
             str(video_path),
         ]
-        proc = await asyncio.create_subprocess_exec(
+        async with managed_process(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await proc.communicate()
+        ) as proc:
+            stdout, stderr = await proc.communicate()
         if proc.returncode != 0:
             details = stderr.decode("utf-8", errors="replace")[-4000:]
             raise RuntimeError(
@@ -648,12 +649,12 @@ class MKVService:
     @classmethod
     async def _inspect_tracks_with_mkvmerge(cls, video_path: Path) -> dict:
         mkvmerge_bin = cls._get_mkvmerge_bin()
-        proc = await asyncio.create_subprocess_exec(
+        async with managed_process(
             mkvmerge_bin, "-J", str(video_path),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await proc.communicate()
+        ) as proc:
+            stdout, stderr = await proc.communicate()
         output = stdout.decode("utf-8", errors="replace")
         try:
             info = json.loads(output)
@@ -736,11 +737,11 @@ class MKVService:
         if not ffmpeg or not video_path.is_file():
             return None
         try:
-            process = await asyncio.create_subprocess_exec(
+            async with managed_process(
                 ffmpeg, "-hide_banner", "-nostdin", "-i", str(video_path.resolve()),
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
-            )
-            _, stderr = await process.communicate()
+            ) as process:
+                _, stderr = await process.communicate()
         except OSError:
             logging.debug("Could not read video dimensions with FFmpeg for %s", video_path, exc_info=True)
             return None
@@ -829,12 +830,12 @@ class MKVService:
             )
 
         try:
-            proc = await asyncio.create_subprocess_exec(
+            async with managed_process(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-            )
-            output, _ = await proc.communicate()
+            ) as proc:
+                output, _ = await proc.communicate()
             if (
                 proc.returncode != 0
                 or not temp_output.is_file()
@@ -921,12 +922,12 @@ class MKVService:
                 "-c:s", sub_codec,
                 str(output_sub_path),
             ]
-            proc = await asyncio.create_subprocess_exec(
+            async with managed_process(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-            )
-            stdout, _ = await proc.communicate()
+            ) as proc:
+                stdout, _ = await proc.communicate()
             if proc.returncode != 0 or not output_sub_path.exists() or output_sub_path.stat().st_size <= 0:
                 raise RuntimeError(
                     "خطا در استخراج زیرنویس از MP4 با FFmpeg: "
@@ -946,12 +947,12 @@ class MKVService:
             str(video_path),
             f"{selected_track_id}:{output_sub_path}",
         ]
-        proc = await asyncio.create_subprocess_exec(
+        async with managed_process(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
-        )
-        stdout, _ = await proc.communicate()
+        ) as proc:
+            stdout, _ = await proc.communicate()
         if proc.returncode != 0 or not output_sub_path.exists() or output_sub_path.stat().st_size <= 0:
             raise RuntimeError(
                 "خطا در استخراج زیرنویس: "
@@ -1300,12 +1301,12 @@ class MKVService:
                     *[f"{index}:0" for index in range(1, len(subtitle_inputs) + 1)],
                 ],
             )
-            ff_proc = await asyncio.create_subprocess_exec(
+            async with managed_process(
                 *ff_cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-            )
-            ff_output, _ = await ff_proc.communicate()
+            ) as ff_proc:
+                ff_output, _ = await ff_proc.communicate()
             ff_text = ff_output.decode("utf-8", errors="replace")
             logging.info(
                 "[MP4 SOFTSUB FFMPEG FINISHED] pipeline=%s exit=%s output_exists=%s "
@@ -1366,21 +1367,12 @@ class MKVService:
                             cmd.extend(["-c:s", "srt"])
                 if progress_callback:
                     progress_callback("در حال آماده‌سازی ویدئو برای MKV بدون انکود دوباره...")
-                proc = await asyncio.create_subprocess_exec(
+                async with managed_process(
                     *cmd, str(remux_path),
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.PIPE,
-                )
-                try:
+                ) as proc:
                     _, stderr = await proc.communicate()
-                except asyncio.CancelledError:
-                    if proc.returncode is None:
-                        try:
-                            proc.kill()
-                        except ProcessLookupError:
-                            pass
-                    await proc.wait()
-                    raise
                 if proc.returncode != 0 or stderr:
                     details = stderr.decode("utf-8", errors="replace").strip()[-4000:]
                     raise RuntimeError(f"FFmpeg نتوانست فایل را کپی کند (exit={proc.returncode}): {details}")
@@ -1620,28 +1612,28 @@ class MKVService:
                     str(clean_en_sub),
                 ])
 
-            proc = await asyncio.create_subprocess_exec(
+            async with managed_process(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT
-            )
-            output_chunks: list[str] = []
-            buffer = ""
-            while True:
-                chunk = await proc.stdout.read(4096)
-                if not chunk:
-                    break
-                decoded = chunk.decode("utf-8", errors="replace")
-                output_chunks.append(decoded)
-                buffer += decoded
-                lines = re.split(r"[\r\n]+", buffer)
-                buffer = lines.pop()
-                for line in lines:
-                    if "Progress:" in line and progress_callback:
-                        progress_callback(line.replace("Progress:", "").strip())
-            if buffer.strip() and "Progress:" in buffer and progress_callback:
-                progress_callback(buffer.replace("Progress:", "").strip())
-            await proc.wait()
+            ) as proc:
+                output_chunks: list[str] = []
+                buffer = ""
+                while True:
+                    chunk = await proc.stdout.read(4096)
+                    if not chunk:
+                        break
+                    decoded = chunk.decode("utf-8", errors="replace")
+                    output_chunks.append(decoded)
+                    buffer += decoded
+                    lines = re.split(r"[\r\n]+", buffer)
+                    buffer = lines.pop()
+                    for line in lines:
+                        if "Progress:" in line and progress_callback:
+                            progress_callback(line.replace("Progress:", "").strip())
+                if buffer.strip() and "Progress:" in buffer and progress_callback:
+                    progress_callback(buffer.replace("Progress:", "").strip())
+                await proc.wait()
             mkvmerge_output = "".join(output_chunks).strip()
             if proc.returncode not in (0, 1):
                 diagnostic = mkvmerge_output[-8000:] or "(mkvmerge produced no diagnostic output)"

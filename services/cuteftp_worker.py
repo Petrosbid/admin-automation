@@ -795,6 +795,39 @@ def _list_ftp_directory_for_download(ftp: FTP, remote_dir: str) -> tuple[list[tu
     return files, dirs
 
 
+def sync_rename_remote_file(remote_dir: str, old_name: str, new_name: str, server_config: dict):
+    """Check and rename in one FTP session, serialized with this bot's uploads."""
+    if not all(_safe_ftp_entry_name(name) for name in (old_name, new_name)):
+        raise ValueError("نام فایل معتبر نیست.")
+    with _FTP_SERIAL_LOCK:
+        ftp = _create_ftp_connection(
+            host=server_config["host"], port=server_config["port"],
+            username=server_config["username"], password=server_config["password"],
+            protocol=server_config["protocol"], timeout=server_config["timeout"],
+            passive_mode=server_config["passive_mode"],
+        )
+        try:
+            ftp.cwd(remote_dir)
+            try:
+                entries = {name: facts.get("type", "").lower() for name, facts in ftp.mlsd()}
+            except error_perm as exc:
+                if not str(exc).startswith(("500", "501", "502", "504")):
+                    raise
+                # Older FTP servers lack MLSD. SIZE distinguishes files from directories.
+                entries = {posixpath.basename(name.rstrip("/")): None for name in ftp.nlst()}
+                if old_name in entries:
+                    ftp.voidcmd("TYPE I")
+                    if ftp.size(old_name) is not None:
+                        entries[old_name] = "file"
+            if entries.get(old_name) != "file":
+                raise FileNotFoundError("فایل در این مسیر پیدا نشد.")
+            if any(name != old_name and name.casefold() == new_name.casefold() for name in entries):
+                raise FileExistsError("این نام در پوشه وجود دارد. نام دیگری بفرستید.")
+            ftp.rename(old_name, new_name)
+        finally:
+            _close_ftp_quietly(ftp)
+
+
 def sync_download_subtitle(
     remote_dir: str, filename: str, local_dir: Path, server_config: dict,
 ) -> Path:

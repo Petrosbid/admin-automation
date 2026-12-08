@@ -1,12 +1,14 @@
 """Offline regression checks for the Windows bot. Run with unittest discover -s tests."""
 import asyncio
+import errno
 from contextlib import chdir
 import importlib
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import yaml
 from aiogram import Bot, Dispatcher
@@ -65,6 +67,141 @@ class FileOperations(unittest.TestCase):
         self.assertEqual(clean("..", "fallback.srt"), "fallback.srt")
 
 
+class UIndexChecks(unittest.IsolatedAsyncioTestCase):
+    listing = ('<table class="sr-table"><tr><td><a href="/details.php?id=1">Example</a>'
+               '<a href="magnet:?xt=test">Link</a></td></tr></table>')
+
+    def setUp(self):
+        from services import uindex_service as uindex
+
+        self.monitor = uindex.UIndexMonitor()
+        self.monitor.proxy = "http://localhost:8080"
+        self.enterContext(patch.object(uindex.ProxyManager, "get_proxy_url", return_value=self.monitor.proxy))
+        page = self.monitor.page = AsyncMock()
+        page.is_closed = lambda: False
+        self.read = AsyncMock()
+        page.locator = lambda selector: self.read
+        self.notify = AsyncMock()
+        self.now = 0
+
+        async def advance(seconds):
+            self.now += seconds
+
+        self.enterContext(patch.object(uindex, "time")).monotonic.side_effect = lambda: self.now
+        self.enterContext(patch.object(uindex, "asyncio")).sleep = advance
+
+    async def test_auto_approval_during_redirect(self):
+        from patchright.async_api import Error
+
+        self.read.evaluate.side_effect = (
+            [(None, True)] * 40 + [Error("Execution context was destroyed"), (self.listing, False)]
+        )
+        releases = await self.monitor.fetch(self.notify)
+        self.assertEqual(releases[0]["title"], "Example")
+        self.notify.assert_not_awaited()
+        self.assertFalse(self.monitor.pending)
+
+    async def test_notify_once_after_full_challenge_wait_then_resume(self):
+        self.read.evaluate.side_effect = lambda *a, **kw: (None, self.now >= 3)
+        self.assertEqual(await self.monitor.fetch(self.notify), [])
+        self.assertEqual(self.now, 33)
+        self.assertTrue(self.monitor.pending)
+        await self.monitor.fetch(self.notify, force=True)
+        self.notify.assert_awaited_once()
+        self.read.evaluate.side_effect = None
+        self.read.evaluate.return_value = (self.listing, False)
+        self.assertEqual(len(await self.monitor.fetch(self.notify)), 1)
+        self.monitor.page.goto.assert_awaited_once()
+        self.assertFalse(self.monitor.pending)
+
+    async def test_missing_table_is_not_a_challenge(self):
+        self.read.evaluate.return_value = (None, False)
+        with self.assertRaisesRegex(RuntimeError, "جدول"):
+            await self.monitor.fetch(self.notify)
+        self.assertEqual(self.now, 10)
+        self.notify.assert_not_awaited()
+
+
+class DailyReport(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from services.eztv_tracker_service import AutomationService, EZTVTrackerService
+
+        self.tracker = EZTVTrackerService()
+        self.show = {"title": "Example", "season": 1, "category": "Series", "qualities": ["fullhd_h264"]}
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.remote = {"checked": True, "dirs": []}
+        self.outputs = ["softsub", "hardsub"]
+        self.enterContext(patch.object(AutomationService, "compute_server_remote_dir_for_local_path", return_value="/season"))
+        self.enterContext(patch.object(self.tracker, "_inspect_remote_directory", side_effect=self.list_dir))
+        self.enterContext(patch.object(self.tracker, "get_config", return_value={"required_outputs": self.outputs}))
+        self.enterContext(patch.object(self.tracker, "get_shows", return_value=[self.show]))
+        self.enterContext(patch.object(self.tracker, "_load_state", return_value={}))
+        self.enterContext(patch.object(self.tracker, "_today_episodes_for_show", return_value=[2]))
+        self.enterContext(patch.object(self.tracker, "_show_folder", return_value=self.folder))
+        self.enterContext(patch.object(self.tracker, "_series_index_report_lines", return_value=[]))
+        (self.folder / "FullHD").mkdir()
+        (self.folder / "FullHD" / "Example.S01E02.mkv").touch()
+
+    def list_dir(self, path):
+        if path == "/season":
+            return self.remote
+        return {"checked": True, "files": ["Example.S01E01.mkv"]}
+
+    async def test_soft_only_report(self):
+        report = await self.tracker.build_daily_report()
+        self.assertIn("⏳ سافت‌ساب", report)
+        self.assertNotIn("هاردساب", report)
+        self.assertNotIn("✅ همه کیفیت", report)
+        (self.folder / "720p-SoftSub").mkdir()
+        (self.folder / "720p-SoftSub" / "Example.S01E02.mkv").touch()
+        report = await self.tracker.build_daily_report()
+        self.assertIn("✅ همه کیفیت", report)
+        self.assertIn("✅ سافت‌ساب", report)
+        self.assertNotIn("هاردساب", report)
+        self.assertEqual(self.outputs, ["softsub", "hardsub"])
+
+    async def test_season_hardsub_requires_current_episode(self):
+        (self.folder / "SoftSub").mkdir()
+        (self.folder / "SoftSub" / "Example.S01E02.mkv").touch()
+        self.remote["dirs"] = ["720p-HardSub"]
+        report = await self.tracker.build_daily_report()
+        self.assertIn("⏳ هاردساب", report)
+        self.assertNotIn("✅ همه کیفیت", report)
+        self.remote["dirs"] = []
+        (self.folder / "HardSub").mkdir()
+        self.assertIn("⏳ هاردساب", await self.tracker.build_daily_report())
+        (self.folder / "HardSub" / "Example.S01E02.mkv").touch()
+        report = await self.tracker.build_daily_report()
+        self.assertIn("✅ هاردساب", report)
+        self.assertIn("✅ همه کیفیت", report)
+
+    async def test_incomplete_server_listing_keeps_requirements(self):
+        for info in ({"checked": False}, {"checked": True, "unavailable_servers": [{"id": "backup"}]}):
+            self.remote = info
+            status = await self.tracker._episode_status(self.show, 2)
+            self.assertIn("hardsub", status["required_outputs"])
+
+
+class AvaMovieCaptcha(unittest.IsolatedAsyncioTestCase):
+    async def test_waits_for_loaded_image(self):
+        from bot.site_login import captcha_png
+
+        image = AsyncMock()
+        image.evaluate.side_effect = [None, "cG5n"]
+        self.assertEqual(await captcha_png(image), b"png")
+        image.screenshot.assert_not_awaited()
+
+    async def test_retries_narrow_cross_origin_screenshot(self):
+        from bot.site_login import captcha_png
+
+        image = AsyncMock()
+        image.evaluate.return_value = "screenshot"
+        narrow = bytes(16) + (3).to_bytes(4, "big") + (48).to_bytes(4, "big")
+        full = bytes(16) + (120).to_bytes(4, "big") + (48).to_bytes(4, "big")
+        image.screenshot.side_effect = [narrow, full]
+        self.assertEqual(await captcha_png(image), full)
+
+
 class BotRoutes(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.bot = Bot(token="123456:offline-test")
@@ -75,10 +212,10 @@ class BotRoutes(unittest.IsolatedAsyncioTestCase):
         self.request = AsyncMock(return_value=True)
         self.enterContext(patch.object(self.bot.session, "make_request", self.request))
 
-    async def feed(self, *, command=None, callback=None, user=123):
+    async def feed(self, *, command=None, callback=None, user=123, markup=None):
         sender = {"id": user, "is_bot": False, "first_name": "Test"}
         message = {"message_id": 1, "date": 1700000000, "chat": {"id": user, "type": "private"},
-                   "from": sender, "text": command or "menu"}
+                   "from": sender, "text": command or "menu", "reply_markup": markup}
         payload = {"message": message} if command else {"callback_query": {
             "id": "test", "from": sender, "chat_instance": "test", "message": message, "data": callback,
         }}
@@ -86,6 +223,32 @@ class BotRoutes(unittest.IsolatedAsyncioTestCase):
         update = Update.model_validate({"update_id": 1, **payload}, context={"bot": self.bot})
         await self.dp.feed_update(self.bot, update)
         return [call.args[1] for call in self.request.await_args_list]
+
+    async def test_subtitle_count_menu_and_queue(self):
+        service = app.monitor_mod.monitor_service
+        queue = app.download_handlers_mod.queue_engine
+        for site, path in (("digimovie", "serie"), ("avamovie", "series")):
+            root = service.get_site_url(site).rstrip("/")
+            post = {"site_key": site, "url": f"{root}/{path}/demo/", "details": "فصل دوم قسمت ۱۲"}
+            kb = service._build_post_kb(post)
+            single = kb.inline_keyboard[1][0].callback_data
+            self.assertEqual(single, f"mon:sub:{site}:2:12")
+            _, picker = await self.feed(callback=kb.inline_keyboard[2][0].callback_data, markup=kb)
+            choices = picker.reply_markup.inline_keyboard
+            self.assertEqual(choices[0][0].url, post["url"])
+            _, page = await self.feed(callback=choices[-1][0].callback_data, markup=picker.reply_markup)
+            self.assertEqual(len(page.reply_markup.inline_keyboard[1]), 2)
+            with patch.object(queue, "add_task", new_callable=AsyncMock) as add:
+                add.return_value.task_id = "abc"
+                await self.feed(callback=choices[1][1].callback_data, markup=picker.reply_markup)
+                self.assertEqual(add.await_args.args[-5:], (site, post["url"], 2, 12, 3))
+                await self.feed(callback=single, markup=kb)
+                self.assertEqual(add.await_args.args[-1], 1)
+                reply, = await self.feed(callback=single + ":13", markup=kb)
+                self.assertTrue(reply.show_alert)
+                self.assertEqual(add.await_count, 2)
+            movie = service._build_post_kb(dict(post, url=f"{root}/movie/demo/", details=""))
+            self.assertEqual(len(movie.inline_keyboard), 2)
 
     async def test_admin_home_and_menu(self):
         reply, = await self.feed(command="/start")
@@ -128,6 +291,53 @@ class BotRoutes(unittest.IsolatedAsyncioTestCase):
         reply, = await self.feed(command="/start")
         self.assertIn("A&amp;B", reply.text)
 
+    def remote_servers(self):
+        service = app.download_handlers_mod.CuteFTPService
+        servers = [service._normalize_server({
+            "id": host, "host": host, "username": "test", "password": "test",
+            "public_base_url": f"https://{host}.test/files/",
+            "remote_base_dir": "/public_html/English/Movies",
+        }, i) for i, host in enumerate(("dl15", "dl16"))]
+        self.enterContext(patch.object(service, "get_servers", return_value=servers))
+        return service
+
+    async def test_remote_rename_by_url(self):
+        self.remote_servers()
+        url = "https://dl16.test/files/English/Movies/A.2026/SoftSub/Old%20Name.mkv?key=abc"
+        with patch("services.cuteftp_worker._create_ftp_connection") as connect:
+            ftp = connect.return_value
+            ftp.mlsd.return_value = [("Old Name.mkv", {"type": "file"}), ("Taken.mkv", {"type": "dir"})]
+            prompt, = await self.feed(command=url)
+            self.assertIn("Old Name.mkv", prompt.text)
+            self.assertNotIn("key=", prompt.text)
+            await self.feed(command="../escape.mkv")
+            connect.assert_not_called()
+            conflict, = await self.feed(command="Taken")
+            self.assertIn("وجود دارد", conflict.text)
+            ftp.rename.assert_not_called()
+            done, = await self.feed(command="New & Better")
+            self.assertEqual(connect.call_args.kwargs["host"], "dl16")
+            ftp.cwd.assert_called_with("/public_html/English/Movies/A.2026/SoftSub")
+            ftp.rename.assert_called_once_with("Old Name.mkv", "New & Better.mkv")
+            self.assertIn(url.split("Old")[0] + "New%20%26%20Better.mkv", done.text)
+            self.assertEqual(ftp.quit.call_count, 2)
+            self.assertEqual(await self.feed(command="ordinary text"), [])
+
+    async def test_remote_rename_menu_cancel_and_unrelated_links(self):
+        service = self.remote_servers()
+        url = "https://dl15.test/files/English/Series/Show/S01/E01.mkv"
+        await self.feed(callback="menu:direct_dl")
+        prompt, = await self.feed(command=url)
+        self.assertIn("تغییر نام", prompt.text)
+        await self.feed(callback="menu:home")
+        self.assertEqual(await self.feed(command="other.mkv"), [])
+        for text in (url.replace("dl15.test", "dl15.test.invalid"), url + "\nhttps://other.test/a.mkv"):
+            reply, = await self.feed(command=text)
+            self.assertIn("lnk:purpose:", str(reply.reply_markup))
+        for part in ("%2e%2e", "a%2fb", "a%0d%0ab", "a%5cb"):
+            self.assertIsNone(service.resolve_public_file(url.replace("Show", part)))
+        self.assertIsNone(service.resolve_public_file(url + "/"))
+
     async def test_site_toggle_and_cancel_url(self):
         _, section = await self.feed(callback="monsite:toggle:psa")
         self.assertIn("monsite:url:psa", str(section.reply_markup))
@@ -143,7 +353,139 @@ class BotRoutes(unittest.IsolatedAsyncioTestCase):
         self.assertIn("menu:home", str(screen.reply_markup))
 
 
+class MonitorSubtitles(unittest.IsolatedAsyncioTestCase):
+    def test_episode_range_and_smallest_softsub_per_episode(self):
+        from services.monitor_subtitles import select_subtitle_video, select_subtitle_videos
+        for site, path in (("digimovie", "serie"), ("avamovie", "series")):
+            url = f"https://example.test/{path}/demo/"
+            rows = []
+            for season, quality, size, episodes in (
+                (2, "SoftSub", 500, [9, 6, 8, 5]), (2, "SoftSub", 300, [8]),
+                (2, "HardSub", 100, [7, 8]), (1, "SoftSub", 200, [6, 7]),
+            ):
+                links = "".join(
+                    f'<a class="partlink" href="/S{season:02}E{n:02}.{size}.mkv">دانلود</a>' for n in episodes
+                )
+                if site == "digimovie":
+                    rows.append(f'<div class="dllinks"><div class="item_row_series">'
+                                f'<div class="head_season">فصل {season}</div>'
+                                f'<div class="head_left_side"><h3>{quality}</h3></div>'
+                                f'<span class="size_dl">{size} MB</span><div class="parts">{links}</div></div></div>')
+                else:
+                    rows.append(f'<div class="dl-item"><div class="item-header"><span class="season">فصل {season}</span></div>'
+                                f'<div class="dl-content"><div class="card"><div class="card-header">{quality}'
+                                f'<span class="size">{size} MB</span></div>'
+                                f'<div class="series-dl-links">{links}</div></div></div></div>')
+            html = "".join(rows)
+            videos, _ = select_subtitle_videos(site, html, url, 2, 8, 3)
+            self.assertEqual(list(videos), [6, 7, 8])
+            self.assertIsNone(videos[7])
+            self.assertEqual(videos[6].size, 500 * 1024 ** 2)
+            self.assertEqual(videos[8].size, 300 * 1024 ** 2)
+            self.assertEqual(select_subtitle_video(site, html, url)[0].episode, 9)
+
+    async def test_batch_continues_after_missing_and_failed_episodes(self):
+        from services.monitor_subtitles import SubtitleVideo
+        mod = app.download_handlers_mod
+        videos = {n: SubtitleVideo(f"https://example.test/{n}.mkv", 100, 1, n) for n in (4, 5, 6)}
+        videos[5] = None
+        bot = AsyncMock()
+        download = AsyncMock(side_effect=[RuntimeError("offline"), None])
+        with patch.object(mod.monitor_service, "resolve_subtitle_downloads", return_value=(videos, download)), \
+             patch.object(mod.DownloaderService, "find_video_files", return_value=[Path("6.mkv")]), \
+             patch.object(mod.MKVService, "extract_all_subtitles", return_value=[Path("6.srt")]), \
+             self.assertLogs(level="ERROR"):
+            files = await mod._monitor_subtitle_job(bot, 123, "avamovie", "https://example.test/series/x", 1, 6, 3)
+        self.assertEqual(files, ["6.srt"])
+        self.assertEqual(download.await_count, 2)
+        self.assertTrue(all(not call.args[1].exists() for call in download.await_args_list))
+        self.assertIn("4، 5", bot.send_message.await_args.args[1])
+
+
 class DownloadInputs(unittest.IsolatedAsyncioTestCase):
+    async def test_suggested_download_source_tags(self):
+        from services.automation_service import AutomationService
+
+        with patch.object(AutomationService, "detect_audio_channels_tag", return_value="2CH"):
+            for source, expected in (("WebRip", "WEB-DL"), ("BluRip", "BluRay"),
+                                     ("WEB-RIP", "WEB-DL"), ("blu_rip", "BluRay"), ("HDTV", "HDTV")):
+                with self.subTest(source=source):
+                    movie = await AutomationService.build_standard_raw_filename_for_folder(
+                        Path(f"Film.{source}.720p.mkv"), "720p", "Film", is_series=False, movie_quality="720p",
+                    )
+                    self.assertEqual(movie, f"Film.720p.{expected}.EBTV.mkv")
+                    episode = await AutomationService.build_standard_raw_filename_for_folder(
+                        Path(f"Show.S01E02.720p.{source}.mkv"), f"720p-{source}", "Show",
+                    )
+                    self.assertEqual(episode, f"Show.S01E02.720p.{expected}.EBTV.mkv")
+
+    @unittest.skipUnless(os.name == "nt", "Windows sharing violation")
+    async def test_transfer_waits_for_open_video_without_copying(self):
+        from bot.download_handlers import _publish_staged_video
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "episode.mkv"
+            target = Path(temp) / "final.mkv"
+            source.write_bytes(b"complete")
+            with source.open("rb") as lock:
+                async def release(delay):
+                    self.assertFalse(target.exists())
+                    lock.close()
+
+                with patch("asyncio.sleep", side_effect=release) as sleep:
+                    await _publish_staged_video(source, target)
+                sleep.assert_awaited_once()
+            self.assertFalse(source.exists())
+            self.assertEqual(target.read_bytes(), b"complete")
+
+    async def test_locked_rss_video_is_preserved_after_retries(self):
+        from bot import download_handlers as downloads
+        staged = []
+
+        async def download(link, folder, **kwargs):
+            video = folder / "release" / "Strike.S07E01.1080p.mkv"
+            video.parent.mkdir()
+            video.write_bytes(b"complete")
+            (video.parent / "screen0001.jpg").touch()
+            staged.append(video)
+
+        locked = PermissionError("locked")
+        locked.winerror = 32
+        with (tempfile.TemporaryDirectory() as temp,
+              patch.object(downloads.DownloaderService, "download", download),
+              patch.object(Path, "rename", side_effect=locked),
+              patch("asyncio.sleep") as sleep,
+              patch.object(downloads, "set_download_file_name") as set_name):
+            with self.assertRaisesRegex(RuntimeError, "دانلود کامل شد") as error:
+                await downloads._smart_download_pipeline_job(
+                    AsyncMock(), 123, "magnet:test", Path(temp),
+                    automated_background=True, expected_episode_tag="S07E01",
+                )
+            self.assertEqual(sleep.await_count, 6)
+            self.assertIn(str(staged[0].parents[1]), str(error.exception))
+            self.assertEqual(staged[0].read_bytes(), b"complete")
+            set_name.assert_called_with(staged[0].name)
+            self.assertFalse(list(Path(temp).iterdir()))
+
+    async def test_cross_volume_transfer_publishes_only_complete_copy(self):
+        from bot.download_handlers import _publish_staged_video
+        rename = Path.rename
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "episode.mkv"
+            target = Path(temp) / "final.mkv"
+            source.write_bytes(b"complete")
+
+            def cross_volume(path, dest):
+                if path == source:
+                    raise OSError(errno.EXDEV, "different volumes")
+                self.assertEqual(path.suffix, ".part")
+                self.assertEqual(path.read_bytes(), b"complete")
+                return rename(path, dest)
+
+            with patch.object(Path, "rename", cross_volume):
+                await _publish_staged_video(source, target)
+            self.assertEqual(target.read_bytes(), b"complete")
+            self.assertFalse(list(Path(temp).glob("*.part")))
+
     async def test_drive_file_uses_installed_api(self):
         from services.downloader_service import DownloaderService
         with tempfile.TemporaryDirectory() as temp, patch("gdown.download", autospec=True) as download:
@@ -159,6 +501,181 @@ class DownloadInputs(unittest.IsolatedAsyncioTestCase):
         one, two = await asyncio.gather(_save_torrent(message), _save_torrent(message))
         self.assertNotEqual(one.parent, two.parent)
         self.assertEqual(one.name, two.name)
+
+
+class TorrentCancellation(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.dest = Path(temp.name).resolve()
+        self.old = {"hash": "a" * 40, "save_path": str(self.dest)}
+        self.other = {"hash": "b" * 40, "save_path": str(self.dest / "other")}
+        self.mine = {"hash": "c" * 40, "save_path": str(self.dest), "progress": .3}
+
+    async def test_cancel_webui_during_add_only_removes_new_torrent(self):
+        from services.downloader_service import DownloaderService
+
+        adding = asyncio.Event()
+        session = AsyncMock()
+        response = AsyncMock(status=200)
+        response.text.return_value = "Ok."
+        response.json.side_effect = [[self.old], [self.old, self.other], [self.old, self.other, self.mine]]
+        session.get.return_value = response
+        deleted = []
+
+        async def post(url, data):
+            if url.endswith("/add"):
+                fields = {field[0]["name"]: field[2] for field in data._fields}
+                self.assertEqual(fields["sequentialDownload"], "true")
+                self.assertEqual(fields["firstLastPiecePrio"], "true")
+                adding.set()
+                await asyncio.Event().wait()
+            elif url.endswith("/delete"):
+                deleted.append(data)
+            return response
+
+        session.post.side_effect = post
+        with patch("aiohttp.ClientSession") as client:
+            client.return_value.__aenter__.return_value = session
+            task = asyncio.create_task(DownloaderService._download_qbt_webui_api("magnet:?xt=test", self.dest))
+            await asyncio.wait_for(adding.wait(), 2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 3)
+        self.assertEqual(deleted, [{"hashes": self.mine["hash"], "deleteFiles": "true"}])
+
+    async def test_cli_cancel_and_success_use_different_delete_flags(self):
+        import json
+        from services.downloader_service import DownloaderService
+
+        torrent = self.dest / "video.torrent"
+        torrent.touch()
+        for cancel in (True, False):
+            self.mine["progress"] = .3 if cancel else 1
+            proc = MagicMock(returncode=0)
+            proc.communicate = AsyncMock(side_effect=[
+                (b"[]", b""), (b"", b""), (json.dumps([self.mine]).encode(), b""), (b"", b""),
+            ])
+            ready = asyncio.Event()
+            with patch("services.downloader_service.managed_process") as launch:
+                launch.return_value.__aenter__.return_value = proc
+                task = asyncio.create_task(DownloaderService._download_qbt_cli(
+                    "qbt", str(torrent), self.dest, lambda _: ready.set()
+                ))
+                await asyncio.wait_for(ready.wait(), 2)
+                if cancel:
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(task, 2)
+                else:
+                    self.assertEqual(await task, self.dest)
+                add = launch.call_args_list[1].args
+                self.assertIn("--sequential", add)
+                self.assertIn("--first-last-prio", add)
+                delete = launch.call_args.args
+                self.assertEqual(delete[2:4], ("delete", self.mine["hash"]))
+                self.assertEqual("--with-files" in delete, cancel)
+
+
+class ProcessCancellation(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.queue = app.queue_mod.QueueManager()
+        self.spawn = asyncio.create_subprocess_exec
+        self.proc = None
+
+    async def asyncTearDown(self):
+        if self.proc and self.proc.returncode is None:
+            self.proc.kill()
+            await self.proc.wait()
+        for worker in self.queue._workers:
+            worker.cancel()
+        await asyncio.gather(*self.queue._workers, return_exceptions=True)
+
+    async def launch_writer(self, *cmd, **kwargs):
+        # A real process holds the partial file open and then stops reporting progress.
+        if "--output" in cmd:
+            self.partial = Path(cmd[cmd.index("--output") + 1])
+        else:
+            self.partial = Path(cmd[1].removeprefix("--dir=")) / "video.mkv.aria2"
+        script = (
+            "import sys, time\n"
+            "f = open(sys.argv[1], 'wb')\n"
+            "print('Encoding: 17%', flush=True)\n"
+            "time.sleep(60)"
+        )
+        self.proc = await self.spawn(sys.executable, "-c", script, str(self.partial), **kwargs)
+        return self.proc
+
+    async def cancel_writer(self, kind, func, *args, **kwargs):
+        with patch("asyncio.create_subprocess_exec", self.launch_writer):
+            job = await self.queue.add_task(kind, kind, func, *args, notify_completion=False, **kwargs)
+            async with asyncio.timeout(5):
+                while "17%" not in job.progress and not job.is_finished:
+                    await asyncio.sleep(.01)
+            self.assertFalse(job.is_finished, job.error)
+            self.assertTrue(self.partial.exists())
+            running = job.running_asyncio_task
+            self.assertTrue(self.queue.cancel_task(job.task_id))
+            self.queue.remove_task(job.task_id)
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(running, 3)
+            self.assertIsNotNone(self.proc.returncode)
+            self.assertFalse(self.partial.exists())
+
+    async def test_cancel_aria2_removes_private_staging_without_http_retry(self):
+        from bot.download_handlers import _smart_download_pipeline_job
+        from services.downloader_service import DownloaderService
+
+        with patch.object(DownloaderService, "_resolve_binary", return_value="aria2c"), \
+                patch.object(DownloaderService, "_download_http_direct") as fallback:
+            await self.cancel_writer("download", _smart_download_pipeline_job,
+                                     None, 123, "https://example.invalid/video.mkv", self.root)
+            fallback.assert_not_awaited()
+            self.assertFalse(self.partial.parent.exists())
+
+    async def test_cancel_handbrake_preserves_previous_output(self):
+        from services.handbrake_service import HandBrakeService, MKVService
+
+        video, sub, preset, output = [self.root / name for name in
+                                      ("in.mkv", "in.srt", "preset.json", "out.mp4")]
+        video.write_bytes(b"input")
+        sub.write_text("1\n00:00:00,000 --> 00:00:01,000\nHello\n", encoding="utf8")
+        preset.write_text("{}")
+        output.write_bytes(b"previous")
+        with patch.object(MKVService, "merge_softsub"), \
+                patch.object(MKVService, "list_subtitle_tracks", return_value=[{"codec": "SRT"}]), \
+                patch.object(HandBrakeService, "_build_all_audio_cli_flags", return_value=[]):
+            await self.cancel_writer("handbrake", HandBrakeService.encode_hardsub,
+                                     video, sub, output, str(preset), "test", sync_mode="reviewed")
+        self.assertEqual(output.read_bytes(), b"previous")
+        self.assertFalse(list(self.root.glob("_temp_*")))
+
+    async def test_cancel_during_spawn(self):
+        from services.process_utils import managed_process
+
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def delayed_spawn(*cmd):
+            self.proc = await self.spawn(*cmd)
+            started.set()
+            await release.wait()
+            return self.proc
+
+        async def run():
+            async with managed_process(sys.executable, "-c", "import time; time.sleep(60)"):
+                self.fail("Cancelled job entered the process body")
+
+        with patch("asyncio.create_subprocess_exec", delayed_spawn):
+            task = asyncio.create_task(run())
+            await asyncio.wait_for(started.wait(), 5)
+            task.cancel()
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 3)
+        self.assertIsNotNone(self.proc.returncode)
 
 
 class QueueLifecycle(unittest.IsolatedAsyncioTestCase):
