@@ -12,16 +12,17 @@ from core.proxy_manager import ProxyManager
 
 URL = "https://uindex.org/search.php?c=2"
 CHALLENGE_WAIT = 30
+TABLE_SELECTOR = "table.uk-table, table.sr-table"
 
 # Read both signals from the same document, even across automatic redirects.
 READ_LISTING = """root => {
     const doc = root.ownerDocument;
-    const table = doc.readyState === 'loading' ? null : root.querySelector('table.sr-table');
+    const table = doc.readyState === 'loading' ? null : root.querySelector('%s');
     const challenge = !!root.querySelector(
         "#challenge-form, #challenge-running, iframe[src*='challenges.cloudflare.com/']"
     ) || /just a moment|security verification/i.test(doc.title);
     return [table?.outerHTML, challenge];
-}"""
+}""" % TABLE_SELECTOR
 
 
 def parse_listing(table):
@@ -31,7 +32,7 @@ def parse_listing(table):
         magnet = row.select_one('a[href^="magnet:?xt="]')
         if not title or not magnet:
             continue
-        cell = row.select_one("td.sr-col-seeders")
+        cell = row.select_one("td.c-seed, td.sr-col-seeders")
         seeds = cell.get_text(strip=True).replace(",", "") if cell else ""
         releases.append(dict(id="uindex:" + title["href"], title=title.get_text(" ", strip=True),
                              link=magnet["href"], seeders=int(seeds) if seeds.isdecimal() else None,
@@ -76,7 +77,7 @@ class UIndexMonitor:
                     raise
             else:
                 if html:
-                    return BeautifulSoup(html, "html.parser").select_one("table.sr-table")
+                    return BeautifulSoup(html, "html.parser").select_one(TABLE_SELECTOR)
                 now = time.monotonic()
                 if challenge and not saw_challenge:
                     saw_challenge = True

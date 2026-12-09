@@ -215,7 +215,8 @@ def smart_auto_final_selection_kb(
     selected_softsub_qualities: set[str],
     selected_hardsub_srt: set[str],
     auto_upload: bool = True,
-    include_en: bool = True
+    include_en: bool = True,
+    review_timing: bool = True,
 ) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
 
@@ -281,6 +282,13 @@ def smart_auto_final_selection_kb(
         )
     )
 
+    timing_mark = "🟢 فعال" if review_timing else "🔴 غیرفعال"
+    builder.row(
+        InlineKeyboardButton(
+            text=f"⏱ بررسی هماهنگی زیرنویس: {timing_mark}",
+            callback_data="sauto_hbq:toggle_timing"
+        )
+    )
     up_mark = "🟢 فعال" if auto_upload else "🔴 غیرفعال"
     builder.row(
         InlineKeyboardButton(
@@ -905,17 +913,28 @@ def subtitle_folder_browser_kb(
 def queue_management_kb(
     page_tasks: list[Any],
     page: int = 0,
-    total_pages: int = 1
+    total_pages: int = 1,
+    batch_id: str | None = None,
 ) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
 
-    controls = [InlineKeyboardButton(text="🔄 تازه‌سازی", callback_data=f"qpage:{page}")]
-    if page_tasks:
+    prefix = f"qgroup:{batch_id}" if batch_id else "qpage"
+    controls = [InlineKeyboardButton(text="🔄 تازه‌سازی", callback_data=f"{prefix}:{page}")]
+    if batch_id:
+        controls.append(InlineKeyboardButton(text="بازگشت به صف", callback_data="menu:queues"))
+    elif page_tasks:
         controls.append(InlineKeyboardButton(text="پاک‌سازی تمام‌شده‌ها", callback_data=f"qact:clear_finished:{page}"))
     builder.row(*controls)
-    _append_pagination_row(builder, "qpage", page, total_pages)
+    _append_pagination_row(builder, prefix, page, total_pages)
 
     for t in page_tasks:
+        if hasattr(t, "members"):
+            action, label = ("qdelgroup", "حذف از تاریخچه") if t.is_finished else ("qstopgroup", "لغو کل دسته")
+            builder.row(
+                InlineKeyboardButton(text=f"📦 جزئیات {t.batch_id}", callback_data=f"qgroup:{t.batch_id}:0"),
+                InlineKeyboardButton(text=label, callback_data=f"{action}:{t.batch_id}:{page}"),
+            )
+            continue
         status_str = str(getattr(t, "status", ""))
         is_done = getattr(
             t,

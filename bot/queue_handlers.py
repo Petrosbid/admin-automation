@@ -1,6 +1,7 @@
 import html
 import math
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from aiogram import Router, F
 from aiogram.types import CallbackQuery
@@ -247,6 +248,58 @@ def _sort_tasks_by_priority(tasks: list[QueueTask]) -> list[QueueTask]:
     return running + ordered_pending + list(reversed(finished))
 
 
+@dataclass
+class SeriesGroup:
+    batch_id: str
+    members: list[QueueTask]
+
+    @property
+    def is_finished(self):
+        return all(t.is_finished for t in self.members)
+
+    @property
+    def status(self):
+        if not self.is_finished:
+            return "در حال اجرا" if any("اجرا" in t.status for t in self.members) else "در انتظار"
+        return "خطا/لغو" if any(t.error or t.is_cancelled for t in self.members) else "تکمیل شد"
+
+    def card(self):
+        tasks = self.members
+        dest = next((p for t in tasks if t.queue_type == "download"
+                     for p in t.args if isinstance(p, Path)), None)
+        name = "/".join(dest.parts[-3:]) if dest else _extract_task_paths_info(tasks[0])["dest_dir"]
+        counts = []
+        for kind, label in QUEUE_HEADERS.items():
+            subset = [t for t in tasks if t.queue_type == kind]
+            if subset:
+                done = sum("تکمیل" in t.status for t in subset)
+                counts.append(f"{label} {done}/{len(subset)}")
+        pct = sum(100 if t.is_finished else _parse_metrics_by_type(t.queue_type, t.progress)["pct_float"]
+                  for t in tasks) / len(tasks)
+        errors = sum(bool(t.error or t.is_cancelled) for t in tasks)
+        return "\n".join([
+            f"📦 <b>دستهٔ سریال · {self.status}</b> <code>{self.batch_id}</code>",
+            f"📂 <code>{html.escape(name[:100])}</code>",
+            " · ".join(counts),
+            f"پایان پردازش‌ها <code>{_make_modern_progress_bar(pct)}</code> · خطا/لغو {errors}",
+        ])
+
+
+def _group_series_queue(tasks):
+    rows = []
+    groups = {}
+    for task in tasks:
+        token = getattr(task, "batch_id", None)
+        if not token or not token.startswith("series-"):
+            rows.append(task)
+            continue
+        if token not in groups:
+            groups[token] = SeriesGroup(token, [])
+            rows.append(groups[token])
+        groups[token].members.append(task)
+    return rows
+
+
 def _extract_page_from_call(data: str) -> int:
     parts = data.split(":")
     for p in reversed(parts):
@@ -255,7 +308,7 @@ def _extract_page_from_call(data: str) -> int:
     return 0
 
 
-async def _render_queue_message(call: CallbackQuery, page: int = 0, notice: str = ""):
+async def _render_queue_message(call: CallbackQuery, page: int = 0, notice: str = "", batch_id=None):
     await call.answer(notice or None)
     all_tasks = queue_engine.get_queue_summary()
     if not all_tasks:
@@ -270,19 +323,23 @@ async def _render_queue_message(call: CallbackQuery, page: int = 0, notice: str 
                 raise
         return
 
+    sorted_tasks = _sort_tasks_by_priority(all_tasks)
+    members = [t for t in sorted_tasks if t.batch_id == batch_id] if batch_id else []
+    if not members:
+        batch_id = None
+    all_tasks = members or _group_series_queue(sorted_tasks)
     running_count = sum(1 for t in all_tasks if "اجرا" in str(t.status))
     pending_count = sum(1 for t in all_tasks if "انتظار" in str(t.status))
     done_count = sum(1 for t in all_tasks if "تکمیل" in str(t.status))
     err_count = sum(1 for t in all_tasks if any(k in str(t.status) for k in ("خطا", "لغو")))
 
-    sorted_tasks = _sort_tasks_by_priority(all_tasks)
-    total_tasks = len(sorted_tasks)
+    total_tasks = len(all_tasks)
     total_pages = max(1, math.ceil(total_tasks / PAGE_SIZE))
 
     page = max(0, min(page, total_pages - 1))
     start_idx = page * PAGE_SIZE
     end_idx = start_idx + PAGE_SIZE
-    page_tasks = sorted_tasks[start_idx:end_idx]
+    page_tasks = all_tasks[start_idx:end_idx]
 
     summary_banner = (
         f"📊 <b>صف پردازش (صفحه {page + 1} از {total_pages})</b>\n"
@@ -293,11 +350,11 @@ async def _render_queue_message(call: CallbackQuery, page: int = 0, notice: str 
     )
 
     cards = [
-        _format_task_card_html(t, queue_engine.get_pending_position(t.task_id))
+        t.card() if isinstance(t, SeriesGroup) else _format_task_card_html(t, queue_engine.get_pending_position(t.task_id))
         for t in page_tasks
     ]
     full_text = summary_banner + "\n\n" + "\n\n".join(cards)
-    kb = queue_management_kb(page_tasks, page=page, total_pages=total_pages)
+    kb = queue_management_kb(page_tasks, page=page, total_pages=total_pages, batch_id=batch_id)
 
     try:
         await call.message.edit_text(
@@ -328,6 +385,25 @@ async def cb_queue_noop(call: CallbackQuery):
     await call.answer()
 
 
+@router.callback_query(F.data.startswith("qgroup:series-"))
+async def cb_queue_group(call: CallbackQuery):
+    _, token, page = call.data.split(":")
+    await _render_queue_message(call, int(page), batch_id=token)
+
+
+@router.callback_query(F.data.startswith(("qstopgroup:series-", "qdelgroup:series-")))
+async def cb_manage_group(call: CallbackQuery):
+    action, token, page = call.data.split(":")
+    members = [t for t in queue_engine.tasks.values() if t.batch_id == token]
+    if action == "qstopgroup":
+        count = sum(queue_engine.cancel_task(t.task_id) for t in members if not t.is_finished)
+        notice = f"{count} پردازش لغو شد."
+    else:
+        count = sum(queue_engine.remove_task(t.task_id) for t in members if t.is_finished)
+        notice = f"{count} پردازش از تاریخچه حذف شد."
+    await _render_queue_message(call, int(page), notice)
+
+
 @router.callback_query(F.data.startswith("qact:clear_finished"))
 async def cb_clear_finished_tasks(call: CallbackQuery):
     page = _extract_page_from_call(call.data)
@@ -342,7 +418,13 @@ async def cb_delete_single_task(call: CallbackQuery):
     page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
     task = queue_engine.tasks.get(task_id)
     removed = task and task.is_finished and queue_engine.remove_task(task_id)
-    await _render_queue_message(call, page, "از تاریخچه حذف شد." if removed else "این مورد قابل حذف نیست.")
+    await _render_queue_message(call, page, "از تاریخچه حذف شد." if removed else "این مورد قابل حذف نیست.",
+                                batch_id=_detail_batch(task))
+
+
+def _detail_batch(task):
+    token = getattr(task, "batch_id", None)
+    return token if token and token.startswith("series-") else None
 
 
 @router.callback_query(F.data.startswith("qcancel:"))
@@ -356,7 +438,7 @@ async def cb_cancel_and_remove_task(call: CallbackQuery):
         notice = "درخواست لغو ثبت شد."
     else:
         notice = "این پردازش دیگر فعال نیست."
-    await _render_queue_message(call, page, notice)
+    await _render_queue_message(call, page, notice, batch_id=_detail_batch(task))
 
 
 @router.callback_query(F.data.startswith("qprio:"))
@@ -372,4 +454,4 @@ async def cb_change_task_priority(call: CallbackQuery):
         notice = f"جایگاه جدید {pos} از {total_p}"
     else:
         notice = "جابجایی در این جهت ممکن نیست."
-    await _render_queue_message(call, page, notice)
+    await _render_queue_message(call, page, notice, batch_id=_detail_batch(queue_engine.tasks.get(task_id)))

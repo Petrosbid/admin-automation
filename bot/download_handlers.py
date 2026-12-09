@@ -10,6 +10,7 @@ import uuid
 from weakref import WeakValueDictionary
 from pathlib import Path
 from aiogram import Router, F, Bot
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import Message, CallbackQuery, FSInputFile, InlineKeyboardButton
 from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
@@ -17,12 +18,14 @@ from aiogram.fsm.state import StatesGroup, State
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from core.config_loader import cfg
+from core.batch_rename import rename_files_to
 from core.file_names import safe_basename
 from core.queue_manager import (
     download_display_name,
     queue_engine,
     safe_throttled_edit_text,
     set_download_file_name,
+    set_download_batch,
     set_download_work_dir,
 )
 from services.downloader_service import DownloaderService
@@ -41,6 +44,8 @@ from bot.keyboards import (
 )
 
 router = Router()
+if "SERIES_REVIEWS" not in globals():
+    SERIES_REVIEWS: dict[str, dict] = {}
 
 # حافظه موقت برای نگهداری آیتم‌هایی که پس از اتمام دانلود منتظر تایید نام یا تصمیم FullHD توسط ادمین هستند
 if "PENDING_POST_DL_ITEMS" not in globals():
@@ -59,6 +64,7 @@ class DownloadStates(StatesGroup):
     waiting_link_for_sub_extract = State()
     browsing_local_for_sub_extract = State()
     waiting_post_dl_custom_name = State()
+    waiting_series_pattern = State()
 
 
 def is_admin(user_id: int) -> bool:
@@ -233,12 +239,13 @@ async def _extract_and_queue_fullhd_english_subtitle(
     season_or_movie_dir: Path,
     is_series: bool,
     episode_tag: str,
+    batch_id: str | None = None,
 ) -> Path | None:
     key = (Path(season_or_movie_dir).resolve(), episode_tag.upper() if is_series else "")
     lock = _english_download_locks.setdefault(key, asyncio.Lock())
     async with lock:
         return await _prepare_fullhd_english_subtitle(
-            bot, chat_id, video_path, season_or_movie_dir, is_series, episode_tag
+            bot, chat_id, video_path, season_or_movie_dir, is_series, episode_tag, batch_id
         )
 
 
@@ -249,6 +256,7 @@ async def _prepare_fullhd_english_subtitle(
     season_or_movie_dir: Path,
     is_series: bool,
     episode_tag: str,
+    batch_id: str | None = None,
 ) -> Path | None:
     """
     Reuse an existing EN sidecar or extract one from the downloaded FullHD file.
@@ -277,6 +285,8 @@ async def _prepare_fullhd_english_subtitle(
         )
     except Exception as exc:
         logging.exception("Could not extract English subtitle for %s", video_path)
+        if batch_id:
+            return None
         await bot.send_message(
             chat_id,
             "❌ <b>استخراج زیرنویس انگلیسی با خطا مواجه شد.</b>\n"
@@ -287,6 +297,8 @@ async def _prepare_fullhd_english_subtitle(
         return None
 
     if not existing_en or not existing_en.is_file() or existing_en.stat().st_size <= 0:
+        if batch_id:
+            return None
         title = (
             season_or_movie_dir.parent.name
             if is_series and AutomationService.SEASON_DIR_REGEX.match(season_or_movie_dir.name)
@@ -311,6 +323,7 @@ async def _prepare_fullhd_english_subtitle(
             existing_en,
             remote_dir,
             skip_identical=True,
+            batch_id=batch_id,
             notify_completion=True,
         )
     except Exception as exc:
@@ -325,6 +338,8 @@ async def _prepare_fullhd_english_subtitle(
         )
         return existing_en
 
+    if batch_id:
+        return existing_en
     await bot.send_message(
         chat_id,
         "🇬🇧 <b>زیرنویس انگلیسی آماده شد و آپلود آن در صف قرار گرفت.</b>\n"
@@ -479,6 +494,7 @@ async def _smart_download_pipeline_job(
     expected_episode_tag: str | None = None,
     anime_show: dict | None = None,
     telegram_file_id: str | None = None,
+    defer_series_review: bool = False,
 ) -> list[Path]:
     """دانلود ایزوله، اکسترکت و اجرای پس‌پردازش فقط روی خروجی همین تسک."""
     dest_dir = Path(dest_dir).resolve()
@@ -650,6 +666,19 @@ async def _smart_download_pipeline_job(
 
     set_download_file_name(", ".join(path.name for path in new_videos))
     is_series, season_or_movie_dir, series_or_movie_title = _resolve_series_or_movie_context(dest_dir)
+
+    if is_series and not automated_background and (defer_series_review or len(new_videos) > 1):
+        for index, video in enumerate(new_videos):
+            if _is_480p_download(dest_dir, video):
+                new_videos[index] = await MKVService.convert_eac3_audio_to_aac(
+                    video, progress_callback=progress_callback,
+                )
+        if not defer_series_review:
+            # One archive or torrent can itself contain a complete season.
+            batch_id = "series-" + uuid.uuid4().hex[:10]
+            set_download_batch(batch_id)
+            await _prepare_series_review(bot, chat_id, batch_id, new_videos)
+        return new_videos
 
     # همگام‌سازی ساختار فصل با سرور؛ در دانلود برنامه‌ریزی‌شده پیام جداگانه صادر نمی‌کنیم.
     if not automated_background:
@@ -837,7 +866,7 @@ def _release_fullhd_monitor(task: asyncio.Task):
         return
     if error:
         logging.error(
-            "FullHD automation status monitor failed: %s",
+            "Batch status monitor failed: %s",
             error,
             exc_info=(type(error), error, error.__traceback__),
         )
@@ -973,7 +1002,7 @@ async def _watch_fullhd_batch_notification(
     initial_tasks: list,
     notes: list[str],
 ):
-    """Send one final Telegram report for an automatic FullHD encode batch."""
+    """Send one final report after all workers and their child uploads finish."""
     known = {task.task_id: task for task in initial_tasks}
     stable_cycles = 0
 
@@ -988,12 +1017,14 @@ async def _watch_fullhd_batch_notification(
         complete = bool(tasks) and all(task.is_finished for task in tasks)
         stable_cycles = stable_cycles + 1 if complete else 0
         if stable_cycles >= 2:
-            final_report = _build_fullhd_status_text(
-                title,
-                tasks,
-                notes,
-                final=True,
-            )
+            if batch_id.startswith("series-"):
+                done = sum(not t.error and not t.is_cancelled for t in tasks)
+                final_report = (
+                    f"📦 پایان پردازش دستهٔ <b>{html.escape(title)}</b> · <code>{batch_id}</code>\n"
+                    f"✅ موفق {done} · خطا یا لغو {len(tasks) - done}"
+                )
+            else:
+                final_report = _build_fullhd_status_text(title, tasks, notes, final=True)
             try:
                 await bot.send_message(
                     chat_id,
@@ -1004,7 +1035,7 @@ async def _watch_fullhd_batch_notification(
                 )
             except Exception:
                 logging.exception(
-                    "Could not send automatic FullHD completion notification for batch %s",
+                    "Could not send completion notification for batch %s",
                     batch_id,
                 )
             return
@@ -1069,6 +1100,7 @@ async def _schedule_fullhd_destination_automation(
     is_series: bool,
     ep_tag: str,
     automated_background: bool = False,
+    series_batch_id: str | None = None,
 ):
     """
     کیفیت‌های تعریف‌شده در مقصد را می‌خواند و فقط همان رزولوشن‌ها را از FullHD انکود می‌کند.
@@ -1183,7 +1215,7 @@ async def _schedule_fullhd_destination_automation(
             )
             target.output_file = target.output_file.with_name(movie_output_name)
     targets_by_quality = {target.quality_tag: target for target in targets}
-    batch_id = uuid.uuid4().hex[:10]
+    batch_id = series_batch_id or uuid.uuid4().hex[:10]
     tasks = []
     notes: list[str] = []
 
@@ -1231,6 +1263,8 @@ async def _schedule_fullhd_destination_automation(
         )
         tasks.append(task)
 
+    if series_batch_id:
+        return len(tasks)
     if not tasks:
         if automated_background:
             logging.warning("No FullHD encode tasks could be scheduled for %s: %s", vid_path, notes)
@@ -1278,20 +1312,7 @@ async def _schedule_fullhd_destination_automation(
     monitor.add_done_callback(_release_fullhd_monitor)
 
 
-async def _check_and_prompt_auto_softsub_for_new_quality(
-    bot: Bot,
-    chat_id: int,
-    vid_path: Path,
-    is_series: bool,
-    season_or_movie_dir: Path,
-    ep_tag: str,
-    automated_background: bool = False
-):
-    """
-    بررسی وجود زیرنویس فارسی در پوشه زیرنویس پس از دانلود یک کیفیت جدید:
-    اگر برای این قسمت (یا فیلم) زیرنویس فارسی موجود باشد، از کاربر تاییدیه می‌گیرد
-    تا نسخه سافت‌ساب این کیفیت جدید را هم بسازد و به سرور آپلود کند.
-    """
+async def _softsub_info(vid_path: Path, is_series: bool, season_or_movie_dir: Path, ep_tag: str):
     if not vid_path.exists():
         return
 
@@ -1324,15 +1345,45 @@ async def _check_and_prompt_auto_softsub_for_new_quality(
     else:
         soft_out_dir = season_or_movie_dir / "SoftSub"
 
-    soft_name = (
-        AutomationService.build_softsub_filename(vid_path) if is_series
-        else await AutomationService.build_movie_release_filename(
-            vid_path, vid_path.parent.name, season_or_movie_dir.name, softsub=True,
-        )
-    )
+    soft_name = AutomationService.build_softsub_filename(vid_path, preserve_name=True)
     soft_out_file = soft_out_dir / soft_name
     remote_soft_dir = AutomationService.compute_server_remote_dir_for_local_path(soft_out_dir)
 
+    return {
+        "type": "new_quality_softsub",
+        "raw_video": str(vid_path.resolve()),
+        "output_file": str(soft_out_file.resolve()),
+        "fa_sub": str(fa_sub.resolve()) if fa_sub else None,
+        "remote_sub": remote_sub,
+        "en_sub": str(en_sub.resolve()) if en_sub else None,
+        "quality_folder": vid_path.parent.name,
+        "remote_soft_dir": remote_soft_dir,
+    }
+
+
+async def _check_and_prompt_auto_softsub_for_new_quality(
+    bot: Bot,
+    chat_id: int,
+    vid_path: Path,
+    is_series: bool,
+    season_or_movie_dir: Path,
+    ep_tag: str,
+    automated_background: bool = False
+):
+    """
+    بررسی وجود زیرنویس فارسی در پوشه زیرنویس پس از دانلود یک کیفیت جدید:
+    اگر برای این قسمت (یا فیلم) زیرنویس فارسی موجود باشد، از کاربر تاییدیه می‌گیرد
+    تا نسخه سافت‌ساب این کیفیت جدید را هم بسازد و به سرور آپلود کند.
+    """
+    info = await _softsub_info(vid_path, is_series, season_or_movie_dir, ep_tag)
+    if not info:
+        return
+    soft_out_file = Path(info["output_file"])
+    soft_out_dir = soft_out_file.parent
+    remote_soft_dir = info["remote_soft_dir"]
+    remote_sub = info["remote_sub"]
+    fa_sub = Path(info["fa_sub"]) if info["fa_sub"] else None
+    en_sub = Path(info["en_sub"]) if info["en_sub"] else None
     if automated_background and fa_sub:
         brand = cfg.get("branding", "global_title_and_track_name", ".::EmpireBestTv.Com::.")
         auto_upload = False
@@ -1364,16 +1415,7 @@ async def _check_and_prompt_auto_softsub_for_new_quality(
         return
 
     token = uuid.uuid4().hex[:6]
-    PENDING_POST_DL_ITEMS[token] = {
-        "type": "new_quality_softsub",
-        "raw_video": str(vid_path.resolve()),
-        "output_file": str(soft_out_file.resolve()),
-        "fa_sub": str(fa_sub.resolve()) if fa_sub else None,
-        "remote_sub": remote_sub,
-        "en_sub": str(en_sub.resolve()) if en_sub else None,
-        "quality_folder": vid_path.parent.name,
-        "remote_soft_dir": remote_soft_dir,
-    }
+    PENDING_POST_DL_ITEMS[token] = info
 
     kb = InlineKeyboardBuilder()
     kb.row(
@@ -1428,13 +1470,7 @@ async def _run_softsub_with_remote_subtitle(
         )
 
 
-@router.callback_query(F.data.startswith(("pdl:softyes:", "pdl:softlocal:")))
-async def cb_pdl_new_quality_softsub_accept(call: CallbackQuery):
-    token = call.data.split(":")[2]
-    info = PENDING_POST_DL_ITEMS.pop(token, None)
-    if not info:
-        return await call.answer("⚠️ این آیتم منقضی شده است.", show_alert=True)
-
+async def _enqueue_softsub(info: dict, auto_upload: bool, batch_id: str | None = None):
     raw_vid = Path(info["raw_video"])
     out_file = Path(info["output_file"])
     remote_sub = info.get("remote_sub")
@@ -1442,8 +1478,7 @@ async def cb_pdl_new_quality_softsub_accept(call: CallbackQuery):
     en_sub = Path(info["en_sub"]) if info.get("en_sub") else None
     brand = cfg.get("branding", "global_title_and_track_name", ".::EmpireBestTv.Com::.")
 
-    auto_upload = call.data.startswith("pdl:softyes:")
-    task = await queue_engine.add_task(
+    return await queue_engine.add_task(
         "mkvtoolnix",
         f"SoftSub [{info['quality_folder']}]: {out_file.name}",
         _run_softsub_with_remote_subtitle if remote_sub else AutomationService.run_softsub_and_optional_upload,
@@ -1453,8 +1488,20 @@ async def cb_pdl_new_quality_softsub_accept(call: CallbackQuery):
         en_sub,
         brand,
         auto_upload,
+        batch_id=batch_id,
     )
 
+
+@router.callback_query(F.data.startswith(("pdl:softyes:", "pdl:softlocal:")))
+async def cb_pdl_new_quality_softsub_accept(call: CallbackQuery):
+    token = call.data.split(":")[2]
+    info = PENDING_POST_DL_ITEMS.pop(token, None)
+    if not info:
+        return await call.answer("⚠️ این آیتم منقضی شده است.", show_alert=True)
+
+    auto_upload = call.data.startswith("pdl:softyes:")
+    task = await _enqueue_softsub(info, auto_upload)
+    out_file = Path(info["output_file"])
     destination = f"☁️ مقصد آپلود پس از اتمام: `{info['remote_soft_dir']}`\n" if auto_upload else ""
     action = "سافت‌ساب و آپلود خودکار" if auto_upload else "سافت‌ساب (بدون آپلود)"
     await call.message.edit_text(
@@ -1814,9 +1861,274 @@ async def _render_download_folder_browser(
         await target_msg_or_call.answer(text[:4000], reply_markup=kb, parse_mode="Markdown")
 
 
+def _download_receipt(task_ids: list[str]) -> str:
+    first = queue_engine.tasks.get(task_ids[0]) if task_ids else None
+    if first and first.batch_id:
+        return f"شناسه دسته: {first.batch_id}"
+    return "شناسه‌ها: " + ", ".join(task_ids)
+
+
+async def _watch_series_downloads(bot, chat_id, batch_id, tasks):
+    # Keep object references even if the user clears completed queue history.
+    while any(not task.is_finished for task in tasks):
+        await asyncio.sleep(1)
+    videos = [video for task in tasks if not task.error and not task.is_cancelled
+              for video in (task.result or []) if video.is_file()]
+    failed = sum(bool(t.error or t.is_cancelled) for t in tasks)
+    duplicates = sum(t.result == [] for t in tasks)
+    note = f"خطا یا لغو {failed} · بدون فایل جدید {duplicates}"
+    if not videos:
+        await bot.send_message(chat_id, f"📦 {batch_id}\nفایل جدیدی برای پردازش نیست.\n{note}")
+        return
+    await _prepare_series_review(bot, chat_id, batch_id, videos, note)
+
+
+async def _prepare_series_review(bot, chat_id, batch_id, videos, note=""):
+    dest = videos[0].parent
+    _, season, title = _resolve_series_or_movie_context(dest)
+    remote = AutomationService.compute_server_remote_dir_for_local_path(dest)
+    try:
+        await _check_and_notify_missing_local_folders(bot, chat_id, season)
+    except Exception:
+        logging.exception("Could not compare season folders for %s", batch_id)
+    try:
+        remote_info = await CuteFTPService.inspect_remote_dir(remote)
+    except Exception:
+        logging.exception("Could not inspect destination for %s", batch_id)
+        remote_info = {}
+    fallback = AutomationService.extract_season_num_from_dir(season)
+    items = []
+    errors = 0
+    for video in videos:
+        tag = AutomationService.extract_episode_tag(video.name, fallback_season=fallback) or ""
+        suggested = video.name
+        soft = None
+        if tag:
+            try:
+                suggested = AutomationService.match_filename_from_server_siblings(
+                    remote_info.get("files", []), tag, video.suffix, dest.name,
+                ) or await AutomationService.build_standard_raw_filename_for_folder(
+                    video, dest.name, title, tag, is_series=True,
+                )
+                suggested = safe_basename(suggested, video.name)
+            except Exception:
+                logging.exception("Cannot suggest a name for %s", video)
+                errors += 1
+            try:
+                soft = await _softsub_info(video, True, season, tag)
+            except Exception:
+                logging.exception("Cannot check subtitles for %s", video)
+                errors += 1
+        items.append(dict(video=video, tag=tag, suggested=suggested, soft=soft))
+    if errors:
+        note += f"\n⚠️ خطا در بررسی نام یا زیرنویس‌ {errors} مورد"
+    exists = remote_info.get("exists")
+    review = dict(chat_id=chat_id, season=season, title=title, remote=remote, exists=exists,
+                  items=items, names=[item["suggested"] for item in items], note=note,
+                  upload=bool(exists and cfg.get("cuteftp", "auto_upload_after_download", True)),
+                  soft="no", fullhd=dest.name.casefold() == "fullhd", encode=False)
+    SERIES_REVIEWS[batch_id] = review
+    await bot.send_message(chat_id, **_series_panel(batch_id, review))
+
+
+def _series_panel(token, review, page=0):
+    items = review["items"]
+    pages = math.ceil(len(items) / 5)
+    page = max(0, min(page, pages - 1))
+    kb = InlineKeyboardBuilder()
+
+    def button(label, action):
+        return InlineKeyboardButton(text=label, callback_data=f"series:{token}:{action}")
+
+    lines = [
+        f"📦 <b>{html.escape(review['title'])} · {len(items)} فایل</b>  <code>{token}</code>",
+        html.escape(review["note"]),
+        f"☁️ <code>{html.escape(review['remote'])}</code>",
+    ]
+    if not review["exists"]:
+        lines.append("در صورت انتخاب آپلود، پوشهٔ مقصد در صورت نیاز ساخته می‌شود.")
+    lines.append(f"\n<b>پیش‌نمایش نام‌ها · صفحه {page + 1} از {pages}</b>")
+    for index in range(page * 5, min(len(items), (page + 1) * 5)):
+        item = items[index]
+        original = item["video"].name
+        name = review["names"][index]
+        lines.append(f"{index+1}. <code>{html.escape(original)}</code>")
+        if original != name:
+            lines.append(f"↳ <code>{html.escape(name)}</code>")
+    if pages > 1:
+        kb.row(*(button(label, f"page{n}") for label, n in (("⬅️ قبلی", page-1), ("بعدی ➡️", page+1))
+                 if 0 <= n < pages))
+    kb.row(button("نام پیشنهادی", "std"), button("نام اصلی", "keep"), button("✏️ الگو", "custom"))
+    kb.row(button("✅ آپلود فایل‌های اصلی" if review["upload"] else "⬜ آپلود فایل‌های اصلی", "upload"))
+    count = sum(bool(item["soft"]) for item in items)
+    lines.append(f"\nزیرنویس فارسی برای {count} از {len(items)} فایل پیدا شد.")
+    if count:
+        kb.row(*(button(("✅ " if review["soft"] == code else "") + label, code)
+                 for code, label in (("no", "بدون سافت‌ساب"), ("local", "فقط ساخت"), ("yes", "ساخت و آپلود"))))
+    if review["fullhd"]:
+        kb.row(button(("✅ " if review["encode"] else "⬜ ") + "انکود و آپلود کیفیت‌های EBTV و زیرنویس انگلیسی", "encode"))
+    lines.append("تنظیمات برای همهٔ صفحه‌ها اعمال می‌شود.")
+    kb.row(button(f"تأیید و اجرا برای {len(items)} فایل", "apply"), button("انصراف", "cancel"))
+    return dict(text="\n".join(lines), reply_markup=kb.as_markup(), parse_mode="HTML")
+
+
+def _series_names(items, pattern):
+    names = []
+    for item in items:
+        video, tag = item["video"], item["tag"]
+        if not tag:
+            raise ValueError("شمارهٔ بعضی قسمت‌ها مشخص نیست. نام اصلی یا پیشنهادی را انتخاب کنید.")
+        episode = tag.split("E")[1]
+        name = pattern.replace("{tag}", tag).replace("*", episode)
+        if name.lower().endswith(video.suffix.lower()):
+            name = name[:-len(video.suffix)]
+        if "*" not in pattern and "{tag}" not in pattern:
+            name += "." + tag
+        name += video.suffix
+        if name != safe_basename(name) or len(name) > 255:
+            raise ValueError("نام نامعتبر است. الگوی دیگری بفرستید.")
+        names.append(name)
+    if len(set(map(str.casefold, names))) != len(names):
+        raise ValueError("نام تکراری است. از الگوی دیگری استفاده کنید.")
+    return names
+
+
+@router.callback_query(F.data.startswith("series:"))
+async def cb_series_review(call: CallbackQuery, state: FSMContext):
+    _, token, action = call.data.split(":")
+    review = SERIES_REVIEWS.get(token)
+    if not review or review["chat_id"] != call.message.chat.id:
+        return await call.answer("این دسته قبلاً بررسی شده یا منقضی شده است.", show_alert=True)
+    if action == "custom":
+        await state.set_state(DownloadStates.waiting_series_pattern)
+        await state.update_data(series_token=token, series_message_id=call.message.message_id)
+        await call.answer()
+        return await call.message.answer(
+            "الگوی نام را بفرستید. نمونه‌ <code>Show.{tag}.720p</code> یا <code>Show.S01E*.720p</code>\n"
+            "به جای {tag} فصل و قسمت و به جای * شمارهٔ واقعی قسمت قرار می‌گیرد. "
+            "بدون این علامت‌ها فصل و قسمت به انتهای نام اضافه می‌شود. پسوند حفظ می‌شود.",
+            parse_mode="HTML",
+        )
+    if action in ("apply", "cancel"):
+        SERIES_REVIEWS.pop(token)
+    if (await state.get_data()).get("series_token") == token:
+        await state.clear()
+    if action == "cancel":
+        await call.answer()
+        return await call.message.edit_text("عملیات دسته‌ای لغو شد. فایل‌ها با نام اصلی در سیستم ماندند.")
+    if action == "apply":
+        return await _apply_series_review(call, token, review)
+    page = 0
+    if action.startswith("page"):
+        page = int(action[4:])
+    elif action in ("std", "keep"):
+        review["names"] = [i["video"].name if action == "keep" else i["suggested"] for i in review["items"]]
+    elif action in ("yes", "local", "no"):
+        review["soft"] = action
+    elif action in ("upload", "encode"):
+        review[action] = not review[action]
+    await call.answer()
+    panel = _series_panel(token, review, page)
+    try:
+        await call.message.edit_text(**panel)
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
+@router.message(DownloadStates.waiting_series_pattern)
+async def handle_series_pattern(message: Message, state: FSMContext):
+    data = await state.get_data()
+    token = data.get("series_token")
+    review = SERIES_REVIEWS.get(token)
+    if not review or review["chat_id"] != message.chat.id:
+        await state.clear()
+        return await message.answer("این دسته منقضی شده است.")
+    pattern = (message.text or "").strip()
+    if not pattern:
+        return await message.answer("الگوی نام را به صورت متن بفرستید.")
+    try:
+        review["names"] = _series_names(review["items"], pattern)
+    except ValueError as exc:
+        return await message.answer(str(exc))
+    await state.clear()
+    try:
+        await message.bot.edit_message_text(chat_id=message.chat.id, message_id=data["series_message_id"],
+                                            **_series_panel(token, review))
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
+async def _apply_series_review(call, token, review):
+    items = review["items"]
+    sources = [item["video"] for item in items]
+    try:
+        finals = rename_files_to(sources, [v.with_name(n) for v, n in zip(sources, review["names"])])
+    except (ValueError, OSError) as exc:
+        SERIES_REVIEWS[token] = review
+        return await call.answer(f"تغییر نام انجام نشد. {exc}"[:190], show_alert=True)
+    await call.answer("در حال ثبت دسته…")
+    renamed = dict(zip(sources, finals))
+    for task in queue_engine.tasks.values():
+        if task.batch_id == token and task.queue_type == "download" and task.result:
+            task.result = [renamed.get(path, path) for path in task.result]
+            task.download_name = ", ".join(path.name for path in task.result)
+    uploads = softsubs = encodes = errors = 0
+    for item, video in zip(items, finals):
+        if review["upload"]:
+            try:
+                await queue_engine.add_task(
+                    "upload", f"Upload: {video.name}", CuteFTPService.upload_path,
+                    video, review["remote"], preserve_filename=True, batch_id=token,
+                )
+                uploads += 1
+            except Exception:
+                logging.exception("Cannot queue upload for %s", video)
+                errors += 1
+        soft = item["soft"]
+        if review["fullhd"] and review["encode"] and item["tag"]:
+            try:
+                args = (call.bot, review["chat_id"], video, review["season"], True, item["tag"])
+                english = await _extract_and_queue_fullhd_english_subtitle(*args, batch_id=token)
+                if english and soft:
+                    soft["en_sub"] = str(english)
+                encodes += await _schedule_fullhd_destination_automation(
+                    *args, automated_background=True, series_batch_id=token,
+                ) or 0
+            except Exception:
+                logging.exception("Cannot queue FullHD automation for %s", video)
+                errors += 1
+        if soft and review["soft"] != "no":
+            try:
+                soft["raw_video"] = str(video)
+                output = AutomationService.build_softsub_filename(video, preserve_name=True)
+                soft["output_file"] = str(Path(soft["output_file"]).with_name(output))
+                await _enqueue_softsub(soft, review["soft"] == "yes", token)
+                softsubs += 1
+            except Exception:
+                logging.exception("Cannot queue SoftSub for %s", video)
+                errors += 1
+    jobs = [t for t in queue_engine.tasks.values() if t.batch_id == token and t.queue_type != "download"]
+    if jobs:
+        monitor = asyncio.create_task(_watch_fullhd_batch_notification(
+            call.bot, review["chat_id"], token, review["title"], jobs, [],
+        ))
+        _ACTIVE_FULLHD_BATCH_MONITORS.add(monitor)
+        monitor.add_done_callback(_release_fullhd_monitor)
+    soft_label = "سافت‌ساب و آپلود" if review["soft"] == "yes" else "سافت‌ساب"
+    await call.message.edit_text(
+        f"📦 {token} · نام {len(items)} فایل نهایی شد.\n"
+        f"آپلود اصلی {uploads} · {soft_label} {softsubs} · انکود {encodes} · خطای ثبت {errors}",
+        reply_markup=_fullhd_status_markup(),
+    )
+
+
 async def _enqueue_batch_downloads(bot: Bot, chat_id: int, targets: list[str], dest_dir: Path, telegram_file_id: str | None = None) -> list[str]:
-    task_ids = []
+    tasks = []
     total = len(targets)
+    grouped = total > 1 and _resolve_series_or_movie_context(dest_dir)[0]
+    batch_id = "series-" + uuid.uuid4().hex[:10] if grouped else None
     for idx, t_link in enumerate(targets, start=1):
         label = f"دانلود هوشمند [{idx}/{total}] در {dest_dir.name}" if total > 1 else f"دانلود هوشمند در {dest_dir.name}"
         task = await queue_engine.add_task(
@@ -1828,11 +2140,16 @@ async def _enqueue_batch_downloads(bot: Bot, chat_id: int, targets: list[str], d
             t_link,
             dest_dir,
             telegram_file_id=telegram_file_id,
+            batch_id=batch_id, defer_series_review=grouped,
             download_name=t_link if telegram_file_id else "",
         )
         task.manual_eztv_key = eztv_tracker_service.manual_release_key(download_display_name(task), dest_dir)
-        task_ids.append(task.task_id)
-    return task_ids
+        tasks.append(task)
+    if grouped:
+        monitor = asyncio.create_task(_watch_series_downloads(bot, chat_id, batch_id, tasks))
+        _ACTIVE_FULLHD_BATCH_MONITORS.add(monitor)
+        monitor.add_done_callback(_release_fullhd_monitor)
+    return [task.task_id for task in tasks]
 
 
 # ==================== ۲. دانلود لینک مستقیم / تورنت / مگا / گوگل درایو ====================
@@ -1844,9 +2161,9 @@ async def cb_direct_dl(call: CallbackQuery, state: FSMContext):
         "📥 **دانلود هوشمند فیلم یا سریال (تکی و گروهی Batch)**\n\n"
         "🔗 لطفاً **یک یا چند لینک (مستقیم، Magnet، Mega.nz، Google Drive، FileQ)** را ارسال کنید:\n"
         "• برای تغییر نام روی سرور مقصد، لینک کامل یک فایل از همان سرور را بفرستید.\n"
-        "• برای **دانلود گروهی (Batch)**، بین هر لینک یک خط فاصله بگذارید.\n"
+        "• برای **دانلود گروهی (Batch)**، هر لینک را در یک خط بفرستید. در پوشهٔ فصل سریال، نام‌گذاری، آپلود و سافت‌ساب را پس از دانلود برای کل دسته انتخاب می‌کنید.\n"
         "• برای FileQ، اگر سایت تأیید خواست، آن را در مرورگر دستگاهی که ربات روی آن اجرا می‌شود انجام دهید.\n"
-        "• پس از دانلود، اگر فایل زیپ باشد خودکار خارج می‌شود، نام آن از روی قسمت‌های قبلی سرور کپی (یا استانداردسازی) شده و در همان پوشه در سرور آپلود می‌گردد:",
+        "• آرشیوها خودکار استخراج می‌شوند. نام‌های پیشنهادی بر اساس قسمت‌های قبلی سرور یا الگوی استاندارد ساخته می‌شوند.",
         parse_mode="Markdown"
     )
 
@@ -1967,13 +2284,13 @@ async def cb_dlnav_select_here(call: CallbackQuery, state: FSMContext):
     task_ids = await _enqueue_batch_downloads(call.bot, call.message.chat.id, targets, chosen_dir, data.get("telegram_video_id"))
     await state.clear()
 
-    ids_str = ", ".join([f"`{tid}`" for tid in task_ids])
+    ids_str = _download_receipt(task_ids)
     remote_eq = AutomationService.compute_server_remote_dir_for_local_path(chosen_dir)
     await call.message.edit_text(
         f"✅ تعداد **`{len(task_ids)}` دانلود هوشمند** در صف قرار گرفت!\n"
         f"📂 مسیر ذخیره لوکال:\n`{chosen_dir}`\n"
         f"☁️ مسیر متناظر در سرور اصلی:\n`{remote_eq}`\n"
-        f"🆔 کد تسک‌ها: {ids_str}",
+        f"🆔 {ids_str}",
         reply_markup=main_menu_kb(),
         parse_mode="Markdown"
     )
@@ -2737,7 +3054,7 @@ async def cb_link_start_download(call: CallbackQuery, state: FSMContext):
         f"✅ تعداد <b>{len(task_ids)}</b> دانلود در صف قرار گرفت.\n"
         f"📂 مقصد: <code>{html.escape(str(chosen_dir))}</code>\n"
         f"☁️ مسیر سرور: <code>{html.escape(remote_eq)}</code>\n"
-        f"🆔 شناسه‌ها: {', '.join(html.escape(str(x)) for x in task_ids)}",
+        f"🆔 {_download_receipt(task_ids)}",
         reply_markup=main_menu_kb(),
         parse_mode="HTML",
     )

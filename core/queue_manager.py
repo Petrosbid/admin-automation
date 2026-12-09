@@ -108,6 +108,8 @@ NOTIF_PATH_REGISTRY: dict[str, str] = getattr(
 PENDING_SERVER_SELECTIONS: dict[str, dict] = getattr(
     sys.modules.get(__name__), "PENDING_SERVER_SELECTIONS", {}
 )
+if "_SERIES_SERVERS" not in globals():
+    _SERIES_SERVERS: dict[tuple, str] = {}
 
 # Context inherited by child asyncio tasks created during an automation job.
 if "_CURRENT_AUTOMATION_BATCH_ID" not in globals():
@@ -212,6 +214,12 @@ if "_CURRENT_DOWNLOAD_TASK" not in globals():
     _CURRENT_DOWNLOAD_TASK: ContextVar[QueueTask | None] = ContextVar(
         "current_download_task", default=None
     )
+
+
+def set_download_batch(batch_id: str) -> None:
+    task = _CURRENT_DOWNLOAD_TASK.get()
+    if task is not None:
+        task.batch_id = batch_id
 
 
 def set_download_work_dir(path: Path | None) -> None:
@@ -501,6 +509,19 @@ class QueueManager:
 
     async def resume_task_with_server(self, task_id: str, server_id: str) -> bool:
         """Resume a paused upload task after an administrator selects one of its matching servers."""
+        if task_id.startswith("group-"):
+            waiting = [(tid, info) for tid, info in PENDING_SERVER_SELECTIONS.items()
+                       if info.get("prompt_id") == task_id and tid in self.tasks]
+            if not waiting or server_id not in waiting[0][1]["group_key"][2]:
+                return False
+            _SERIES_SERVERS[waiting[0][1]["group_key"]] = server_id
+            if len(_SERIES_SERVERS) > 500:
+                _SERIES_SERVERS.pop(next(iter(_SERIES_SERVERS)))
+            resumed = False
+            for tid, _ in waiting:
+                if await self.resume_task_with_server(tid, server_id):
+                    resumed = True
+            return resumed
         task = self.tasks.get(str(task_id))
         pending = PENDING_SERVER_SELECTIONS.get(str(task_id))
         if (
@@ -804,8 +825,25 @@ class QueueManager:
                             "remote_dir": str(getattr(e, "remote_dir", "")),
                             "task_title": task.title,
                         }
-                        safe_path = html.escape(str(getattr(e, "remote_dir", "")))
+                        pending = PENDING_SERVER_SELECTIONS[task.task_id]
+                        prompt_id = task.task_id
                         safe_title = html.escape(str(task.title))
+                        if task.queue_type == "upload" and (task_batch_id or "").startswith("series-"):
+                            # Group only identical destinations with the same allowed choices.
+                            choices = tuple(sorted(str(s["id"]) for s in server_choices if s.get("id")))
+                            dest = str(task.args[1]) if len(task.args) > 1 else pending["remote_dir"]
+                            key = (task_batch_id, dest, choices)
+                            if key in _SERIES_SERVERS:
+                                await self.resume_task_with_server(task.task_id, _SERIES_SERVERS[key])
+                                continue
+                            existing = next((p for p in PENDING_SERVER_SELECTIONS.values()
+                                             if p.get("group_key") == key), None)
+                            prompt_id = existing["prompt_id"] if existing else "group-" + uuid.uuid4().hex[:12]
+                            pending.update(group_key=key, prompt_id=prompt_id)
+                            if existing:
+                                continue
+                            safe_title = f"همهٔ آپلودهای دسته {task_batch_id} در {html.escape(dest)}"
+                        safe_path = html.escape(str(getattr(e, "remote_dir", "")))
                         unavailable = list(getattr(e, "unavailable_servers", []) or [])
                         unavailable_note = ""
                         if unavailable:
@@ -819,13 +857,13 @@ class QueueManager:
                         await self._notify_admins(
                             f"⚠️ <b>پوشه مقصد روی چند سرور وجود دارد</b>\n"
                             f"━━━━━━━━━━━━━━━━━━━━\n"
-                            f"🆔 کد تسک: <code>{html.escape(task.task_id)}</code>\n"
+                            f"🆔 شناسه: <code>{html.escape(prompt_id)}</code>\n"
                             f"📌 عملیات: <code>{safe_title}</code>\n"
                             f"📂 مسیر: <code>{safe_path}</code>\n"
                             f"{unavailable_note}\n"
                             "لطفاً سرور موردنظر را انتخاب کنید. لینک مستقیم هر پوشه نیز کنار گزینه آن قرار دارد؛ "
-                            "پس از انتخاب، همین تسک دوباره در صف اجرا می‌شود.",
-                            reply_markup=self._build_server_selection_kb(task.task_id, server_choices),
+                            "پس از انتخاب، عملیات در صف ادامه پیدا می‌کند.",
+                            reply_markup=self._build_server_selection_kb(prompt_id, server_choices),
                         )
                         continue
 

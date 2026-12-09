@@ -6,6 +6,7 @@ import re
 import shutil
 import uuid
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from unittest.mock import call
 
@@ -20,7 +21,7 @@ from core.config_loader import cfg
 from core.file_names import safe_basename
 from core.queue_manager import queue_engine, safe_throttled_edit_text
 from services.downloader_service import DownloaderService
-from services.subtitle_review import review_base_dir, sample_report, save_aligned_subtitle
+from services.subtitle_review import review_base_dir, reviewed_uploads, sample_report, save_aligned_subtitle
 from services.subtitle_service import SubtitleService
 from services.mkv_service import MKVService
 from services.handbrake_service import HandBrakeService
@@ -1192,6 +1193,9 @@ async def _prompt_final_automation_choices_step(
         sauto_selected_soft_quals=default_selected_soft,
         sauto_hb_srt_qualities=default_srt_hb,
         sauto_auto_upload=default_auto_upload,
+        sauto_review_timing=True,
+        timing_subtitles={},
+        timing_action=None,
         sauto_include_en=default_include_en,
     )
 
@@ -1235,6 +1239,7 @@ async def cb_sauto_hb_quality_action(call: CallbackQuery, state: FSMContext):
     sel_soft = set(data.get("sauto_selected_soft_quals", avail_soft))
     srt_set = set(data.get("sauto_hb_srt_qualities", []))
     auto_up = bool(data.get("sauto_auto_upload", True))
+    review_timing = bool(data.get("sauto_review_timing", True))
     include_en = bool(data.get("sauto_include_en", True))
 
     if action.startswith("toggle_soft:"):
@@ -1258,6 +1263,8 @@ async def cb_sauto_hb_quality_action(call: CallbackQuery, state: FSMContext):
         include_en = not include_en
     elif action == "toggle_upload":
         auto_up = not auto_up
+    elif action == "toggle_timing":
+        review_timing = not review_timing
     elif action == "launch":
         return await _execute_smart_automation_batch(
             call, state, list(sel_soft), list(srt_set), auto_up, include_en=include_en
@@ -1267,6 +1274,7 @@ async def cb_sauto_hb_quality_action(call: CallbackQuery, state: FSMContext):
         sauto_selected_soft_quals=list(sel_soft),
         sauto_hb_srt_qualities=list(srt_set),
         sauto_auto_upload=auto_up,
+        sauto_review_timing=review_timing,
         sauto_include_en=include_en,
     )
     await call.message.edit_reply_markup(
@@ -1275,6 +1283,7 @@ async def cb_sauto_hb_quality_action(call: CallbackQuery, state: FSMContext):
             selected_softsub_qualities=sel_soft,
             selected_hardsub_srt=srt_set,
             auto_upload=auto_up,
+            review_timing=review_timing,
             include_en=include_en,
         )
     )
@@ -1340,9 +1349,22 @@ async def _review_next(
             logging.exception("Could not sample %s", fa)
             report = "⚠️ خواندن نمونه‌ها ممکن نشد. زیرنویس را روی ویدیو بررسی کنید."
             persian, english = [], []
-        await state.update_data(timing_lines=[persian, english], timing_header=header)
+        choices = []
+        for prev_ep, prev_video, _, prev_fa, stamp, _ in reversed(approved):
+            if (prev_ep == episode and prev_video != str(review_video)
+                    and overrides.get(prev_video) == prev_fa and prev_fa != str(fa)
+                    and prev_fa not in choices and Path(prev_fa).is_file()
+                    and Path(prev_fa).stat().st_mtime_ns == stamp):
+                choices.append(prev_fa)
+        await state.update_data(timing_lines=[persian, english], timing_header=header,
+                                timing_choices=choices)
         kb = InlineKeyboardBuilder()
         kb.button(text="✅ تأیید زمان‌بندی و ادامه", callback_data=f"timing:yes:{token}")
+        for idx, path in enumerate(choices):
+            kb.button(text=f"♻️ استفاده از سینک قبلی · {Path(path).name[-36:]}",
+                      callback_data=f"timing:use{idx}:{token}")
+        if override:
+            kb.button(text="↩️ بازگشت به زیرنویس اولیه", callback_data=f"timing:original:{token}")
         if persian and english:
             kb.button(text="🔄 سینک با انتخاب دو دیالوگ", callback_data=f"timing:sync:{token}")
         kb.button(text="✏️ توقف برای اصلاح زیرنویس", callback_data=f"timing:no:{token}")
@@ -1366,7 +1388,19 @@ async def cb_review_timing(call: CallbackQuery, state: FSMContext):
     approved = data["timing_approved"]
     _, video, video_stamp, fa, fa_stamp, offset = data["timing_current"]
     persian, english = data["timing_lines"]
-    if decision not in {"sync", "yes", "no", "back"}:
+    reuse = re.fullmatch(r"use([0-9]+)", decision)
+    if reuse or decision == "original":
+        overrides = dict(data.get("timing_subtitles", {}))
+        if reuse:
+            idx = int(reuse[1])
+            choices = data.get("timing_choices", [])
+            if idx >= len(choices) or not Path(choices[idx]).is_file():
+                return await call.answer("این زیرنویس در دسترس نیست.")
+            overrides[video] = choices[idx]
+        else:
+            overrides.pop(video, None)
+        await state.update_data(timing_subtitles=overrides)
+    elif decision not in {"sync", "yes", "no", "back"}:
         match = re.fullmatch(r"(fa|en)([0-9])", decision)
         if not match or int(match[2]) >= len(persian if match[1] == "fa" else english):
             return await call.answer("شمارهٔ خط معتبر نیست.")
@@ -1420,6 +1454,21 @@ async def cb_review_timing(call: CallbackQuery, state: FSMContext):
     return await _schedule_subtitle_jobs(call, state, action[1], approved=approved)
 
 
+async def _upload_reviewed_copy(source: Path, remote_dir: str, *, filename: str,
+                                server_id=None, progress_callback=None):
+    # Keep the original file available to other queued qualities and retries.
+    with TemporaryDirectory() as folder:
+        staged = Path(folder) / Path(filename).name
+        if staged.suffix.lower() == ".srt" and source.suffix.lower() in (".ass", ".ssa"):
+            SubtitleService.convert_ass_to_srt_file(source, staged)
+        else:
+            shutil.copyfile(source, staged)
+        return await CuteFTPService.upload_path(
+            staged, remote_dir, server_id=server_id, progress_callback=progress_callback,
+            preserve_filename=True,
+        )
+
+
 async def _execute_smart_automation_batch(
         call: CallbackQuery,
         state: FSMContext,
@@ -1457,12 +1506,13 @@ async def _execute_smart_automation_batch(
                 videos.append(plan.fullhd_source_video)
             candidates.extend((key, vid, Path(fa_map[key])) for vid in videos)
     action = ["smart", selected_soft_qualities, selected_hb_srt, auto_upload, include_en]
-    if await _review_next(call, state, candidates, action, approved or [], plans=review_plans):
+    review_timing = data.get("sauto_review_timing", True)
+    if review_timing and await _review_next(call, state, candidates, action, approved or [], plans=review_plans):
         return
     batch_id = uuid.uuid4().hex[:10]
     batch_tasks = []
     skipped_items: list[str] = []
-    aligned = data.get("timing_subtitles", {})
+    aligned = data.get("timing_subtitles", {}) if review_timing else {}
 
     for plan in plans:
         key = plan.season_ep_tag if (plan.is_series and plan.season_ep_tag) else "MOVIE"
@@ -1495,34 +1545,36 @@ async def _execute_smart_automation_batch(
             continue
 
         if auto_upload:
-            if fa_sub.exists():
-                r_dir_fa = AutomationService.compute_server_remote_dir_for_local_path(fa_sub)
+            folders = {st.raw_video.resolve(): st.quality_folder_name for st in plan.softsub_targets}
+            reviewed = [
+                (vid, folders.get(vid.resolve(), vid.parent.name), Path(aligned[str(vid.resolve())]))
+                for episode, vid, _ in candidates
+                if episode == key and str(vid.resolve()) in aligned
+            ]
+            uploads = reviewed_uploads(fa_sub, reviewed)
+            if plan.category == "Anime" and fa_sub.suffix.lower() in (".ass", ".ssa"):
+                for filename, source in list(uploads.items()):
+                    srt = fa_sub.with_name(filename).with_suffix(".srt")
+                    if source != fa_sub:
+                        uploads[srt.name] = source
+                    elif srt.is_file():
+                        uploads[srt.name] = srt
+
+            r_dir_fa = AutomationService.compute_server_remote_dir_for_local_path(fa_sub)
+            for filename, source in uploads.items():
+                staged = filename != source.name
                 subtitle_task = await queue_engine.add_task(
                     "upload",
-                    f"AutoUpload Sub [{r_dir_fa}]: {fa_sub.name}",
-                    CuteFTPService.upload_path,
-                    fa_sub,
+                    f"AutoUpload Sub [{r_dir_fa}]: {filename}",
+                    _upload_reviewed_copy if staged else CuteFTPService.upload_path,
+                    source,
                     r_dir_fa,
                     server_id=server_id,
                     batch_id=batch_id,
                     notify_completion=False,
+                    **({"filename": filename} if staged else {"preserve_filename": bool(reviewed)}),
                 )
                 batch_tasks.append(subtitle_task)
-
-                if plan.category == "Anime" and fa_sub.suffix.lower() in (".ass", ".ssa"):
-                    converted_srt = fa_sub.with_suffix(".srt")
-                    if converted_srt.exists():
-                        converted_task = await queue_engine.add_task(
-                            "upload",
-                            f"AutoUpload Sub [{r_dir_fa}]: {converted_srt.name}",
-                            CuteFTPService.upload_path,
-                            converted_srt,
-                            r_dir_fa,
-                            server_id=server_id,
-                            batch_id=batch_id,
-                            notify_completion=False,
-                        )
-                        batch_tasks.append(converted_task)
 
             if include_en and en_sub and en_sub.exists() and plan.category != "Anime":
                 r_dir_en = AutomationService.compute_server_remote_dir_for_local_path(en_sub)

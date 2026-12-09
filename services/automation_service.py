@@ -655,8 +655,12 @@ class AutomationService:
         return AutomationService.normalize_release_order(cleaned)
 
     @classmethod
-    def build_softsub_filename(cls, raw_video: Path) -> str:
-        clean = cls.clean_stem_for_ebtv(raw_video.stem)
+    def build_softsub_filename(cls, raw_video: Path, *, preserve_name: bool = False) -> str:
+        if preserve_name:
+            # The download name is already final. Only replace trailing branding.
+            clean = re.sub(r"(?:\.(?:SoftSub|EBTV))+$", "", raw_video.stem, flags=re.I)
+        else:
+            clean = cls.clean_stem_for_ebtv(raw_video.stem)
         out_ext = ".mp4" if raw_video.suffix.lower() == ".mp4" else ".mkv"
         return f"{clean}.SoftSub.EBTV{out_ext}"
 

@@ -14,6 +14,7 @@ from aiogram.fsm.state import StatesGroup, State
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from core.config_loader import cfg
+from core.batch_rename import rename_files_to
 from core.file_names import safe_basename
 from core.queue_manager import queue_engine
 from services.downloader_service import DownloaderService
@@ -709,31 +710,7 @@ async def cb_batch_rename_start(call: CallbackQuery, state: FSMContext):
 def _rename_files(targets: list[Path], pattern: str) -> list[Path]:
     finals = [src.with_name(_build_renamed_filename(pattern, src, i, len(targets)))
               for i, src in enumerate(targets, 1)]
-    if len(set(finals)) != len(finals) or any(dst.exists() and dst not in targets for dst in finals):
-        raise ValueError("فایلی با نام مقصد وجود دارد.")
-    if any(not src.is_file() for src in targets):
-        raise ValueError("یکی از فایل‌های انتخاب‌شده دیگر موجود نیست.")
-
-    staged = []
-    committed = []
-    try:
-        for src, dst in zip(targets, finals):
-            if str(src) == str(dst):
-                continue
-            temp = src.with_name(f"_ren_tmp_{uuid.uuid4().hex}")
-            src.rename(temp)
-            staged.append((src, temp, dst))
-        for src, temp, dst in staged:
-            temp.rename(dst)
-            committed.append((temp, dst))
-    except OSError:
-        # Move completed destinations aside before restoring overlapping source names.
-        for temp, dst in reversed(committed):
-            dst.rename(temp)
-        for src, temp, dst in reversed(staged):
-            temp.rename(src)
-        raise
-    return finals
+    return rename_files_to(targets, finals)
 
 
 @router.message(MainStates.waiting_batch_rename_pattern)
@@ -1102,13 +1079,13 @@ async def cb_queue_choose_upload_server(call: CallbackQuery):
     try:
         await call.message.edit_text(
             f"✅ سرور انتخاب شد: <code>{server_id}</code>\n"
-            f"🆔 تسک <code>{task_id}</code> دوباره در صف آپلود قرار گرفت.",
+            f"🆔 {'آپلودهای این دسته' if task_id.startswith('group-') else task_id} در صف قرار گرفت.",
             parse_mode="HTML",
             reply_markup=main_menu_kb(),
         )
     except Exception:
         pass
-    await call.answer("تسک برای اجرای مجدد در صف قرار گرفت.")
+    await call.answer("انتخاب سرور ثبت شد.")
 
 
 @router.callback_query(F.data.startswith("ntf:up:"))

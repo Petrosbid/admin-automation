@@ -224,6 +224,28 @@ def save_aligned_subtitle(source: Path, original: Path, video: Path, offset: int
             number += 1
 
 
+def reviewed_uploads(original: Path, reviewed: list[tuple[Path, str, Path]]) -> dict[str, Path]:
+    """Map server filenames to local files for one episode's confirmed releases."""
+    uploads = {original.name: original}
+    resolutions = {}
+    for video, folder, subtitle in reviewed:
+        uploads[subtitle.name] = subtitle
+        tags = f"{video.stem} {folder}"
+        if re.search(r"[xh][. _-]?265|hevc", tags, re.I):
+            continue
+        quality = AutomationService.quality_tag_from_name(tags)
+        if not quality:
+            match = re.search(r"(?<!\d)(720|1080)p?(?!\d)", tags, re.I)
+            quality = f"{match[1]}p" if match else "1080p" if FULLHD.search(tags) else ""
+        if quality in {"720p", "1080p"}:
+            resolutions.setdefault(subtitle, set()).add(quality)
+    for subtitle, qualities in resolutions.items():
+        if qualities == {"720p", "1080p"}:
+            uploads[original.name] = subtitle
+            break
+    return uploads
+
+
 def _timestamp(ms: int) -> str:
     return f"<code>{SubtitleService._ms_to_srt_time(ms).replace(',', '.')}</code>"
 

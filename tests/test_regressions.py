@@ -90,6 +90,19 @@ class UIndexChecks(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(uindex, "time")).monotonic.side_effect = lambda: self.now
         self.enterContext(patch.object(uindex, "asyncio")).sleep = advance
 
+    async def test_redesigned_listing(self):
+        self.read.evaluate.return_value = ("""
+            <table class="uk-table has-cat no-rank"><tbody><tr>
+            <td class="c-name"><a class="uk-mag" href="magnet:?xt=example"></a>
+            <a class="uk-link" href="/details.php?id=42">Example</a><span>New</span></td>
+            <td class="c-seed"><span class="uk-s">1,234</span></td>
+            <td class="c-leech">7</td></tr></tbody></table>
+        """, False)
+        release, = await self.monitor.fetch(self.notify)
+        self.assertEqual(release["title"], "Example")
+        self.assertEqual(release["link"], "magnet:?xt=example")
+        self.assertEqual(release["seeders"], 1234)
+
     async def test_auto_approval_during_redirect(self):
         from patchright.async_api import Error
 
@@ -223,6 +236,57 @@ class BotRoutes(unittest.IsolatedAsyncioTestCase):
         update = Update.model_validate({"update_id": 1, **payload}, context={"bot": self.bot})
         await self.dp.feed_update(self.bot, update)
         return [call.args[1] for call in self.request.await_args_list]
+
+    async def test_series_review_uses_one_pattern_and_only_matching_subtitles(self):
+        mod = app.download_handlers_mod
+        token = "series-offline"
+        with tempfile.TemporaryDirectory() as temp, patch.object(mod, "SERIES_REVIEWS", {}), \
+                patch.object(mod, "_check_and_notify_missing_local_folders", new_callable=AsyncMock) as folders, \
+                patch.object(mod.CuteFTPService, "inspect_remote_dir", AsyncMock(return_value={"exists": False})), \
+                patch.object(mod.AutomationService, "detect_audio_channels_tag", AsyncMock(return_value="2CH")), \
+                patch.object(mod.queue_engine, "add_task", new_callable=AsyncMock) as add:
+            dest = Path(temp) / "Show" / "S02" / "720p-EBTV"
+            dest.mkdir(parents=True)
+            files = [dest / f"Old.S02E{number}.mkv" for number in ("03", "05")]
+            for video in files:
+                video.touch()
+            soft = dict(output_file=str(dest.parent / "720p-EBTV-SoftSub" / "old.mkv"),
+                        fa_sub=str(dest / "fa.srt"), quality_folder=dest.name)
+            bot = AsyncMock()
+            with patch.object(mod, "_softsub_info", AsyncMock(side_effect=[soft, None])):
+                await mod._prepare_series_review(bot, 123, token, files)
+            bot.send_message.assert_awaited_once()
+            folders.assert_awaited_once()
+            await self.feed(callback=f"series:{token}:custom")
+            panel = (await self.feed(command="New.{tag}.720p"))[-1]
+            self.assertIn("New.S02E05.720p.mkv", panel.text)
+            await self.feed(callback=f"series:{token}:upload")
+            await self.feed(callback=f"series:{token}:yes")
+            await self.feed(callback=f"series:{token}:apply")
+            await self.feed(callback=f"series:{token}:apply")
+            self.assertEqual(add.await_count, 3)
+            uploads = [c for c in add.await_args_list if c.args[0] == "upload"]
+            self.assertEqual([c.args[3].name for c in uploads], ["New.S02E03.720p.mkv", "New.S02E05.720p.mkv"])
+            self.assertTrue(all(c.args[3].exists() and c.kwargs["batch_id"] == token for c in add.await_args_list))
+            mux = next(c for c in add.await_args_list if c.args[0] == "mkvtoolnix")
+            self.assertEqual(mux.args[3], uploads[0].args[3])
+            self.assertIn("New.S02E03", mux.args[4].name)
+            self.assertTrue(mux.args[-1])
+
+    async def test_series_queue_collapses_before_pagination(self):
+        from bot import queue_handlers as queues
+        tasks = [app.queue_mod.QueueTask(str(n), "download", "video", AsyncMock(),
+                                        batch_id="series-test") for n in range(8)]
+        tasks.append(app.queue_mod.QueueTask("other", "upload", "single", AsyncMock()))
+        with patch.object(queues.queue_engine, "get_queue_summary", return_value=tasks), \
+                patch.object(queues.queue_engine, "pending_lists", {}):
+            panel = (await self.feed(callback="menu:queues"))[-1]
+            self.assertIn("صفحه 1 از 1", panel.text)
+            self.assertEqual(panel.text.count("series-test"), 1)
+            self.assertIn("single", panel.text)
+            details = (await self.feed(callback="qgroup:series-test:0"))[-1]
+            self.assertIn("صفحه 1 از 2", details.text)
+            self.assertNotIn("single", details.text)
 
     async def test_subtitle_count_menu_and_queue(self):
         service = app.monitor_mod.monitor_service
@@ -403,6 +467,92 @@ class MonitorSubtitles(unittest.IsolatedAsyncioTestCase):
 
 
 class DownloadInputs(unittest.IsolatedAsyncioTestCase):
+    async def test_series_workers_collect_new_episodes_once_and_skip_duplicates(self):
+        mod = app.download_handlers_mod
+        queue = app.queue_mod.QueueManager()
+        bot = AsyncMock()
+
+        async def download(link, folder, **kwargs):
+            (folder / link).write_bytes(b"episode")
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(mod, "queue_engine", queue), \
+                patch.object(mod.DownloaderService, "download", download), \
+                patch.object(mod.eztv_tracker_service, "record_manual_video"), \
+                patch.object(mod, "_prepare_series_review", new_callable=AsyncMock) as review, \
+                patch.object(mod, "_send_standard_name_confirmation_prompt", new_callable=AsyncMock) as single:
+            dest = Path(temp) / "Show" / "S01" / "720p-EBTV"
+            dest.mkdir(parents=True)
+            targets = ["A.S01E01.mkv", "A.S01E02.mkv", "A.S01E03.mkv"]
+            (dest / targets[1]).write_bytes(b"episode")
+            try:
+                ids = await mod._enqueue_batch_downloads(bot, 123, targets, dest)
+                async with asyncio.timeout(5):
+                    while not review.await_count:
+                        await asyncio.sleep(.02)
+                token = queue.tasks[ids[0]].batch_id
+                self.assertTrue(token.startswith("series-"))
+                self.assertTrue(all(queue.tasks[tid].batch_id == token for tid in ids))
+                review.assert_awaited_once()
+                self.assertEqual(review.await_args.args[3], [dest / targets[0], dest / targets[2]])
+                single.assert_not_awaited()
+            finally:
+                for worker in queue._workers:
+                    worker.cancel()
+                await asyncio.gather(*queue._workers, return_exceptions=True)
+
+    async def test_single_torrent_with_multiple_episodes_gets_one_review(self):
+        mod = app.download_handlers_mod
+
+        async def download(link, folder, **kwargs):
+            for n in (1, 2):
+                (folder / f"Test.S01E0{n}.mkv").touch()
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(mod.DownloaderService, "download", download), \
+                patch.object(mod.eztv_tracker_service, "record_manual_video"), \
+                patch.object(mod, "_prepare_series_review", new_callable=AsyncMock) as review:
+            videos = await mod._smart_download_pipeline_job(AsyncMock(), 123, "magnet:test", Path(temp) / "S01")
+            self.assertEqual(len(videos), 2)
+            review.assert_awaited_once()
+            self.assertEqual(review.await_args.args[3], videos)
+
+    async def test_new_quality_preserves_download_name_through_upload_confirmation(self):
+        from bot import download_handlers as downloads
+
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(downloads, "AutomationService") as service, \
+                patch.object(downloads, "PENDING_POST_DL_ITEMS", {}) as pending, \
+                patch.object(downloads.queue_engine, "add_task", new_callable=AsyncMock) as enqueue:
+            from services.automation_service import AutomationService
+            service.build_softsub_filename = AutomationService.build_softsub_filename
+            service.analyze_and_build_plan = AsyncMock()
+            folder = Path(temp) / "Wildwood.2026"
+            folder.mkdir()
+            stem = "Wildwood.2026.2160p.HDR10Plus.DV.WEBRip.6CH.x265.4K.PSA"
+            video = folder / f"{stem}.EBTV.mkv"
+            video.touch()
+            subtitle = folder / "fa.srt"
+            subtitle.touch()
+            service.match_subtitles_to_episodes.return_value = {"MOVIE": subtitle}
+            service.find_existing_english_sidecar.return_value = None
+            bot = AsyncMock()
+            await downloads._check_and_prompt_auto_softsub_for_new_quality(bot, 123, video, False, folder, "")
+            expected = folder / "SoftSub" / f"{stem}.SoftSub.EBTV.mkv"
+            self.assertIn(f"SoftSub/{expected.name}", bot.send_message.await_args.kwargs["text"])
+            token, = pending
+            await downloads.cb_pdl_new_quality_softsub_accept(AsyncMock(data=f"pdl:softyes:{token}"))
+            self.assertEqual(enqueue.await_args.args[4], expected.resolve())
+            self.assertIs(enqueue.await_args.args[-1], True)
+
+    def test_preserve_softsub_name_keeps_tag_order_and_avoids_duplicate_suffix(self):
+        from services.automation_service import AutomationService
+
+        stem = "Show.S01E02.WEBRip.720p.Custom-Group"
+        for suffix in ("", ".ebtv", ".SoftSub.EBTV"):
+            with self.subTest(suffix=suffix):
+                video = Path(f"{stem}{suffix}.mp4")
+                self.assertEqual(AutomationService.build_softsub_filename(video, preserve_name=True),
+                                 f"{stem}.SoftSub.EBTV.mp4")
+
     async def test_suggested_download_source_tags(self):
         from services.automation_service import AutomationService
 
@@ -679,6 +829,37 @@ class ProcessCancellation(unittest.IsolatedAsyncioTestCase):
 
 
 class QueueLifecycle(unittest.IsolatedAsyncioTestCase):
+    async def test_one_server_prompt_per_series_destination(self):
+        from services.cuteftp_service import ServerSelectionRequired
+        queue = app.queue_mod.QueueManager()
+        queue._notify_admins = AsyncMock()
+        token = "series-" + os.urandom(5).hex()
+
+        async def upload(video, dest, server_id=None):
+            if not server_id:
+                raise ServerSelectionRequired(dest, [{"id": "a"}, {"id": "b"}])
+            return server_id
+
+        try:
+            async with asyncio.timeout(4):
+                jobs = [await queue.add_task("upload", "video", upload, n, "/show", batch_id=token)
+                        for n in range(3)]
+                while not all(job.awaiting_server_selection for job in jobs):
+                    await asyncio.sleep(.01)
+                queue._notify_admins.assert_awaited_once()
+                prompt = queue._notify_admins.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+                queue.cancel_task(jobs[0].task_id)
+                self.assertTrue(await queue.resume_task_with_server(prompt.callback_data.split(":")[1], "a"))
+                jobs.append(await queue.add_task("upload", "video", upload, 4, "/show", batch_id=token))
+                while not all(job.is_finished for job in jobs):
+                    await asyncio.sleep(.01)
+                self.assertEqual([job.result for job in jobs[1:]], ["a"] * 3)
+                queue._notify_admins.assert_awaited_once()
+        finally:
+            for worker in queue._workers:
+                worker.cancel()
+            await asyncio.gather(*queue._workers, return_exceptions=True)
+
     async def test_reload_during_job_keeps_batch_and_worker(self):
         mod = app.queue_mod
         queue = mod.QueueManager()
@@ -707,6 +888,100 @@ class QueueLifecycle(unittest.IsolatedAsyncioTestCase):
             for worker in queue._workers:
                 worker.cancel()
             await asyncio.gather(*queue._workers, return_exceptions=True)
+
+
+class SubtitleReviewChecks(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from aiogram.fsm.context import FSMContext
+        from aiogram.fsm.storage.base import StorageKey
+        from aiogram.fsm.storage.memory import MemoryStorage
+        from bot import subtitle_handlers as handlers
+        from services.automation_service import AutomationPlan, SoftSubTarget
+
+        self.h = handlers
+        self.state = FSMContext(MemoryStorage(), StorageKey(1, 2, 3))
+        self.call = AsyncMock()
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.original = self.root / "Show.S01E01.EBTV.srt"
+        self.original.write_text("1\n00:00:01,000 --> 00:00:02,000\nسلام\n", encoding="utf-8")
+        plan = AutomationPlan(True, "Series", self.root, "Show", "S01E01")
+        self.qualities = ["720p-EBTV", "1080p-EBTV"]
+        for quality in self.qualities:
+            video = self.root / f"Show.S01E01.{quality}.mkv"
+            video.touch()
+            plan.softsub_targets.append(SoftSubTarget(video, quality, self.root, video.with_suffix(".out.mkv")))
+        self.enterContext(patch.object(handlers.AutomationService, "analyze_multi_episodes_plan", return_value=[plan]))
+        self.enterContext(patch.object(handlers.AutomationService, "compute_server_remote_dir_for_local_path",
+                                       return_value="/show"))
+        self.enterContext(patch.object(handlers, "_watch_smart_automation_batch", new_callable=AsyncMock))
+        self.queue = self.enterContext(patch.object(handlers.queue_engine, "add_task", return_value=MagicMock()))
+        self.report = self.enterContext(patch.object(handlers, "sample_report", return_value=(
+            "sample", [(1000, 2000, "سلام")], [(3000, 4000, "Hello")])))
+
+    async def asyncSetUp(self):
+        await self.state.update_data(sauto_target_dir=str(self.root), sauto_ep_tags=["S01E01"],
+                                     sauto_final_fa_map={"S01E01": str(self.original)},
+                                     sauto_selected_soft_quals=self.qualities)
+
+    async def decide(self, action):
+        token = (await self.state.get_data())["timing_token"]
+        self.call.data = f"timing:{action}:{token}"
+        await self.h.cb_review_timing(self.call, self.state)
+
+    async def test_reuse_requires_review_and_preserves_original_during_upload(self):
+        await self.h._execute_smart_automation_batch(self.call, self.state, self.qualities, [], True)
+        for action in ("sync", "fa0", "en0", "yes"):
+            await self.decide(action)
+        data = await self.state.get_data()
+        synced = Path(data["timing_choices"][0])
+        self.assertIn("00:00:03,000", synced.read_text(encoding="utf-8-sig"))
+        await self.decide("use0")
+        self.assertEqual(self.report.await_args.args[3], synced)
+        self.queue.assert_not_awaited()
+        await self.decide("original")
+        self.assertEqual(self.report.await_args.args[3], self.original)
+        await self.decide("use0")
+        await self.decide("yes")
+        jobs = self.queue.await_args_list
+        uploads = [j for j in jobs if j.args[0] == "upload"]
+        self.assertEqual(len(uploads), 2)
+        self.assertEqual([j.args[5] for j in jobs if j.args[0] == "mkvtoolnix"], [synced, synced])
+        self.assertEqual(uploads[1].args[3], synced)
+        self.assertTrue(uploads[1].kwargs["preserve_filename"])
+
+        async def verify(path, remote, **kwargs):
+            self.assertEqual(path.name, self.original.name)
+            self.assertEqual(path.read_bytes(), synced.read_bytes())
+            self.assertTrue(kwargs["preserve_filename"])
+
+        job = uploads[0]
+        with patch.object(self.h.CuteFTPService, "upload_path", side_effect=verify) as ftp:
+            await job.args[2](*job.args[3:], filename=job.kwargs["filename"])
+            ftp.assert_awaited_once()
+        self.assertIn("00:00:01,000", self.original.read_text(encoding="utf-8"))
+
+    async def test_toggle_skips_review_and_respects_disabled_upload(self):
+        markup = self.h.smart_auto_final_selection_kb([], set(), set())
+        self.assertTrue(any("🟢" in b.text for row in markup.inline_keyboard for b in row
+                            if b.callback_data == "sauto_hbq:toggle_timing"))
+        for action in ("toggle_timing", "toggle_upload", "launch"):
+            self.call.data = f"sauto_hbq:{action}"
+            await self.h.cb_sauto_hb_quality_action(self.call, self.state)
+        self.report.assert_not_awaited()
+        self.assertEqual([j.args[0] for j in self.queue.await_args_list], ["mkvtoolnix"] * 2)
+
+    def test_only_shared_non_hevc_sync_can_replace_main(self):
+        synced, other = Path("synced.srt"), Path("other.srt")
+        first = (Path("a.mkv"), "720p-EBTV", synced)
+        for second in [(Path("b.mkv"), "1080p-x265-PSA", synced),
+                       (Path("b.H.265.mkv"), "1080p", synced),
+                       (Path("b.HEVC.mkv"), "1080p", synced),
+                       (Path("b.mkv"), "1080p", other),
+                       (Path("b.mkv"), "720p", synced)]:
+            files = self.h.reviewed_uploads(self.original, [first, second])
+            self.assertEqual(files[self.original.name], self.original)
+            self.assertEqual(files[synced.name], synced)
+            self.assertEqual(files[second[2].name], second[2])
 
 
 if __name__ == "__main__":
