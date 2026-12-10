@@ -97,7 +97,7 @@ class UIndexChecks(unittest.IsolatedAsyncioTestCase):
             <a class="uk-link" href="/details.php?id=42">Example</a><span>New</span></td>
             <td class="c-seed"><span class="uk-s">1,234</span></td>
             <td class="c-leech">7</td></tr></tbody></table>
-        """, False)
+        """, False, "TV torrents", "https://uindex.org/search.php")
         release, = await self.monitor.fetch(self.notify)
         self.assertEqual(release["title"], "Example")
         self.assertEqual(release["link"], "magnet:?xt=example")
@@ -107,7 +107,7 @@ class UIndexChecks(unittest.IsolatedAsyncioTestCase):
         from patchright.async_api import Error
 
         self.read.evaluate.side_effect = (
-            [(None, True)] * 40 + [Error("Execution context was destroyed"), (self.listing, False)]
+            [(None, True, "", "")] * 40 + [Error("Execution context was destroyed"), (self.listing, False, "", "")]
         )
         releases = await self.monitor.fetch(self.notify)
         self.assertEqual(releases[0]["title"], "Example")
@@ -115,21 +115,22 @@ class UIndexChecks(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.monitor.pending)
 
     async def test_notify_once_after_full_challenge_wait_then_resume(self):
-        self.read.evaluate.side_effect = lambda *a, **kw: (None, self.now >= 3)
+        self.read.evaluate.side_effect = lambda *a, **kw: (None, self.now >= 3, "", "")
         self.assertEqual(await self.monitor.fetch(self.notify), [])
         self.assertEqual(self.now, 33)
         self.assertTrue(self.monitor.pending)
         await self.monitor.fetch(self.notify, force=True)
         self.notify.assert_awaited_once()
         self.read.evaluate.side_effect = None
-        self.read.evaluate.return_value = (self.listing, False)
+        self.read.evaluate.return_value = (self.listing, False, "", "")
         self.assertEqual(len(await self.monitor.fetch(self.notify)), 1)
         self.monitor.page.goto.assert_awaited_once()
         self.assertFalse(self.monitor.pending)
 
     async def test_missing_table_is_not_a_challenge(self):
-        self.read.evaluate.return_value = (None, False)
-        with self.assertRaisesRegex(RuntimeError, "جدول"):
+        self.monitor.page.goto.return_value.status = 502
+        self.read.evaluate.return_value = (None, False, "Bad Gateway", "https://uindex.org/search.php")
+        with self.assertRaisesRegex(RuntimeError, "Bad Gateway.*HTTP 502"):
             await self.monitor.fetch(self.notify)
         self.assertEqual(self.now, 10)
         self.notify.assert_not_awaited()

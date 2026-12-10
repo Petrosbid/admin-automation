@@ -17,11 +17,17 @@ TABLE_SELECTOR = "table.uk-table, table.sr-table"
 # Read both signals from the same document, even across automatic redirects.
 READ_LISTING = """root => {
     const doc = root.ownerDocument;
-    const table = doc.readyState === 'loading' ? null : root.querySelector('%s');
+    const table = doc.readyState === 'loading' ? null : (
+        root.querySelector('%s') || Array.from(root.querySelectorAll('tr')).find(row =>
+            row.querySelector('a[href^="/details.php?id="]') &&
+            row.querySelector('a[href^="magnet:?xt="]')
+        )?.closest('table')
+    );
     const challenge = !!root.querySelector(
         "#challenge-form, #challenge-running, iframe[src*='challenges.cloudflare.com/']"
     ) || /just a moment|security verification/i.test(doc.title);
-    return [table?.outerHTML, challenge];
+    return [table?.outerHTML, challenge, doc.title.slice(0, 120),
+            doc.location.origin + doc.location.pathname];
 }""" % TABLE_SELECTOR
 
 
@@ -58,13 +64,13 @@ class UIndexMonitor:
             self.driver = self.context = self.page = None
             self.pending = False
 
-    async def _wait_for_listing(self):
+    async def _wait_for_listing(self, status=None):
         root = self.page.locator("html")
         deadline = time.monotonic() + 10
         saw_challenge = False
         while True:
             try:
-                html, challenge = await root.evaluate(READ_LISTING, timeout=2000)
+                html, challenge, title, location = await root.evaluate(READ_LISTING, timeout=2000)
             except BrowserError as exc:
                 # The document can be replaced between locating and evaluating the root.
                 transient = isinstance(exc, BrowserTimeoutError) or any(
@@ -77,7 +83,7 @@ class UIndexMonitor:
                     raise
             else:
                 if html:
-                    return BeautifulSoup(html, "html.parser").select_one(TABLE_SELECTOR)
+                    return BeautifulSoup(html, "html.parser").find("table")
                 now = time.monotonic()
                 if challenge and not saw_challenge:
                     saw_challenge = True
@@ -86,7 +92,10 @@ class UIndexMonitor:
                     return None
                 if now >= deadline:
                     self.pending = False
-                    raise RuntimeError("جدول سریال‌های UIndex در صفحه پیدا نشد.")
+                    details = f"{title or 'بدون عنوان'} • {location}"
+                    if status is not None:
+                        details += f" • HTTP {status} (پاسخ اولیه)"
+                    raise RuntimeError(f"جدول سریال‌های UIndex در صفحه پیدا نشد. {details}")
             await asyncio.sleep(min(0.5, max(0, deadline - time.monotonic())))
 
     async def fetch(self, notify, *, force=False):
@@ -104,9 +113,19 @@ class UIndexMonitor:
             )
             self.proxy = proxy
             self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
+        status = None
         if not self.pending:
-            await self.page.goto(URL, wait_until="domcontentloaded", timeout=45000)
-        table = await self._wait_for_listing()
+            try:
+                response = await self.page.goto(URL, wait_until="domcontentloaded", timeout=45000)
+            except BrowserError as exc:
+                if any(code in str(exc) for code in (
+                    "ERR_PROXY_CONNECTION_FAILED", "ERR_TUNNEL_CONNECTION_FAILED",
+                    "ERR_SOCKS_CONNECTION_FAILED",
+                )):
+                    raise RuntimeError("اتصال به UIndex از طریق پروکسی برقرار نشد. وضعیت V2Ray و پورت پروکسی را بررسی کنید.") from exc
+                raise
+            status = response.status if response else None
+        table = await self._wait_for_listing(status)
         if table is None:
             if not self.pending:
                 await notify("پس از ۳۰ ثانیه، تأیید خودکار Cloudflare انجام نشد. برای ادامه پایش UIndex، تأیید را در پنجره مرورگر UIndex روی دستگاه ربات انجام دهید.")
