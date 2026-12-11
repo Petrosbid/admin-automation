@@ -30,6 +30,7 @@ from core.queue_manager import (
 )
 from services.downloader_service import DownloaderService
 from services.eztv_tracker_service import eztv_tracker_service
+from services.hairmova import HairmovaError, is_hairmova_link, resolve_hairmova
 from services.subtitle_service import SubtitleService
 from services.mkv_service import MKVService
 from services.monitor_service import monitor_service
@@ -44,6 +45,8 @@ from bot.keyboards import (
 )
 
 router = Router()
+if "_HAIRMOVA_CHATS" not in globals():
+    _HAIRMOVA_CHATS: set[int] = set()
 if "SERIES_REVIEWS" not in globals():
     SERIES_REVIEWS: dict[str, dict] = {}
 
@@ -74,6 +77,7 @@ def is_admin(user_id: int) -> bool:
 def _extract_batch_links(raw_text: str) -> list[str]:
     if not raw_text:
         return []
+    raw_text = raw_text.replace(r"https\://business.hairmova.com/", "https://business.hairmova.com/")
     links: list[str] = []
     for line in raw_text.splitlines():
         clean = line.strip()
@@ -2198,6 +2202,8 @@ async def handle_direct_link_input(message: Message, state: FSMContext):
 
 
 async def _route_link_input(message: Message, state: FSMContext, targets: list[str]):
+    if len(targets) == 1 and is_hairmova_link(targets[0]):
+        return await _handle_hairmova(message, targets[0])
     target = CuteFTPService.resolve_public_file(targets[0]) if len(targets) == 1 else None
     if not target:
         return await _show_link_purpose_prompt(message, targets)
@@ -2214,6 +2220,32 @@ async def _route_link_input(message: Message, state: FSMContext, targets: list[s
         f"نام جدید را بدون مسیر بفرستید. پسوند <code>{html.escape(Path(name).suffix)}</code> حفظ می‌شود.",
         parse_mode="HTML", reply_markup=kb.as_markup(),
     )
+
+
+async def _handle_hairmova(message: Message, url: str):
+    chat_id = message.chat.id
+    if chat_id in _HAIRMOVA_CHATS:
+        return await message.answer("یک لینک Hairmova در همین گفت‌وگو در حال بررسی است.")
+    _HAIRMOVA_CHATS.add(chat_id)
+    try:
+        status = await message.answer("در حال باز کردن لینک Hairmova…")
+        try:
+            result = await resolve_hairmova(url, status.edit_text)
+        except HairmovaError as exc:
+            await status.edit_text(str(exc), disable_web_page_preview=True)
+        else:
+            formatted = html.escape(result)
+            if result.startswith(("https://", "http://")):
+                body = f"لینک مقصد Hairmova\n{formatted}"
+            else:
+                body = f"کد Hairmova\n<code>{formatted}</code>"
+            await message.answer(
+                body,
+                parse_mode="HTML", disable_web_page_preview=True,
+            )
+            await status.edit_text("مسیر Hairmova کامل شد.")
+    finally:
+        _HAIRMOVA_CHATS.discard(chat_id)
 
 
 @router.message(DownloadStates.waiting_remote_name)
@@ -3106,7 +3138,7 @@ async def receive_download_torrent(message: Message, state: FSMContext):
         await _render_download_folder_browser(message, state, workspace, page=0)
 
 
-@router.message(StateFilter(None), F.text.regexp(r"(magnet:\?xt=|https?://)"))
+@router.message(StateFilter(None), F.text.regexp(r"(magnet:\?xt=|https?://|https\\://business\.hairmova\.com/)"))
 async def catch_direct_links_in_chat(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return

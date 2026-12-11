@@ -403,6 +403,22 @@ class BotRoutes(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(service.resolve_public_file(url.replace("Show", part)))
         self.assertIsNone(service.resolve_public_file(url + "/"))
 
+    async def test_hairmova_link_from_chat_and_download_prompt(self):
+        mod = app.download_handlers_mod
+        url = "https://business.hairmova.com/test/?sgt=sample"
+        status = AsyncMock()
+        self.request.return_value = status
+        with patch.object(mod, "resolve_hairmova", AsyncMock(return_value="aBC34")) as resolve:
+            for from_menu in (False, True):
+                if from_menu:
+                    await self.feed(callback="menu:direct_dl")
+                _, result = await self.feed(command=url if from_menu else url.replace("https:", r"https\:"))
+                self.assertIn("<code>aBC34</code>", result.text)
+                self.assertEqual(resolve.await_args.args[0], url)
+            reply, = await self.feed(command=url.replace(".com/", ".com.example/"))
+            self.assertIn("lnk:purpose:", str(reply.reply_markup))
+            self.assertEqual(resolve.await_count, 2)
+
     async def test_site_toggle_and_cancel_url(self):
         _, section = await self.feed(callback="monsite:toggle:psa")
         self.assertIn("monsite:url:psa", str(section.reply_markup))

@@ -43,6 +43,7 @@ RELOADABLE_MODULES_ORDER = [
     "services.cuteftp_service",
     "services.uindex_service",
     "services.downloader_service",
+    "services.hairmova",
     "services.automation_service",
     "services.subtitle_review",
     "services.monitor_subtitles",

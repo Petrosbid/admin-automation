@@ -10,4 +10,5 @@ gdown>=6,<7
 chardet
 ffsubsync
 patchright
+playwright
 tzdata
