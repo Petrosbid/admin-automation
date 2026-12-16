@@ -50,6 +50,7 @@ RELOADABLE_MODULES_ORDER = [
     "services.monitor_subtitles",
     "services.monitor_service",
     "services.nyaa_release",
+    "services.ipt_watch",
     "services.eztv_tracker_service",
     "bot.keyboards",
     "bot.queue_handlers",

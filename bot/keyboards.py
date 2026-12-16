@@ -367,13 +367,15 @@ def download_folder_tree_browser_kb(
     subfolders: list[Path],
     current_dir: Path,
     is_root: bool,
-    page: int = 0
+    page: int = 0,
+    *, watch: bool = False,
 ) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
+    action = "🔔 ثبت رصد در این پوشه" if watch else "📥 دانلود در همین پوشه فعلی"
 
     builder.row(
         InlineKeyboardButton(
-            text=f"📥 دانلود در همین پوشه فعلی ({smart_middle_truncate(current_dir.name, 24)})",
+            text=f"{action} ({smart_middle_truncate(current_dir.name, 24)})",
             callback_data="dlnav:select_here"
         )
     )

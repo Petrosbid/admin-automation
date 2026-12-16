@@ -506,6 +506,26 @@ class BotRoutes(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(enqueue.await_args.kwargs["private_torrent"])
             self.assertEqual(enqueue.await_args.kwargs["release_title"], item["title"])
 
+    async def test_private_watch_requires_quality_destination_and_can_be_cancelled(self):
+        service = app.eztv_mod.eztv_tracker_service.ipt_watch
+        self.enterContext(patch.dict(os.environ, IPTORRENTS_RSS_URL="https://iptorrents.com/test"))
+        menu, = await self.feed(callback="menu:direct_dl")
+        self.assertIn("ipt:watch:0", str(menu.reply_markup))
+        await self.feed(callback="ipt:watch:0")
+        invalid, = await self.feed(command="Example")
+        self.assertIn("کیفیت", invalid.text)
+        browser, = await self.feed(command="Example S01E02 FullHD")
+        self.assertIn("ثبت رصد", str(browser.reply_markup))
+        self.assertFalse(service.pending(123, 123))
+        await self.feed(callback="dlnav:select_here")
+        key, = service.pending(123, 123)
+        self.assertFalse(await service.cancel(123, 124, key))
+        page = (await self.feed(callback="ipt:watch:0"))[-1]
+        self.assertIn("1080p", page.text)
+        cancel = page.reply_markup.inline_keyboard[0][0].callback_data
+        await self.feed(callback=cancel)
+        self.assertFalse(service.pending(123, 123))
+
     async def test_series_source_selection_and_quick_edit(self):
         tracker = app.eztv_mod.eztv_tracker_service
         entries = [dict(title="Example", category="Series", season=1, next_episode=1, qualities=["2160p"])]
@@ -1058,6 +1078,87 @@ class PrivateTorrents(unittest.IsolatedAsyncioTestCase):
         self.release = dict(id="ipt:test", source="IPTorrents", title=self.title, link=self.link)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.enterContext(patch.dict(os.environ, IPTORRENTS_RSS_URL="https://iptorrents.com/t.rss?token=secret"))
+
+    def test_private_watch_title_year_episode_and_resolution(self):
+        from services.ipt_watch import matches_watch, parse_watch_query
+
+        for invalid in ("", "Movie", "FullHD", "S01E02 720p", "Movie 4K 1080p", "A 720p\nB 720p"):
+            with self.assertRaises(ValueError):
+                parse_watch_query(invalid)
+        for query, release in (
+            ("Example Movie 4K", "Example.Movie.2026.2160p.BluRay"),
+            ("Example Movie (2026) 2160p", "Example Movie 2026 UHD WEB"),
+            ("EXAMPLE full hd", "Example.S01E02.1080p.HEVC"),
+            ("Example S1E2 fullhd", "Example.2024.1x02.The.Episode.FHD.WEB"),
+            ("Example 720p", "Example_S01_COMPLETE_720p"),
+        ):
+            self.assertTrue(matches_watch(*parse_watch_query(query), release), release)
+        for query, release in (
+            ("Example Movie 2160p", "Example.Movie.2026.1080p.UHD.BluRay"),
+            ("Example Movie 2025 2160p", "Example.Movie.2026.2160p"),
+            ("Example 2160p", "Example.Movie.2026.2160p"),
+            ("Example FullHD", "Another.Example.S01E02.1080p"),
+            ("Example FullHD", "Example.UK.S01E02.1080p"),
+            ("Example S01E02 1080p", "Example.S01E03.1080p"),
+            ("Example S01E02 1080p", "Example.S01E02-E03.1080p"),
+            ("Example S01E02 1080p", "Example.S01E02.2160p"),
+        ):
+            self.assertFalse(matches_watch(*parse_watch_query(query), release), release)
+
+    async def test_private_watch_resumes_and_prioritizes_first_match_once(self):
+        from services.ipt_watch import IPTWatchService, parse_watch_query
+        from core.queue_manager import queue_engine
+
+        self.enterContext(patch.dict(app.cfg.data["paths"], data_dir=str(self.root)))
+        bot = AsyncMock()
+        fetch = AsyncMock(return_value=[])
+        service = self.tracker.ipt_watch
+        await service.poll_once(bot, fetch)
+        fetch.assert_not_awaited()
+        dest = self.root / "Example"
+        self.assertTrue(await service.add(123, 123, *parse_watch_query("Example FULLHD"), dest))
+        self.assertFalse(await service.add(123, 123, *parse_watch_query("example 1080p"), dest))
+        await service.poll_once(bot, fetch)
+        self.assertEqual(len(service.pending(123, 123)), 1)
+        service = IPTWatchService()
+        fetch.return_value = [dict(self.release, link="https://example.test/a.torrent"),
+                              dict(self.release, title="Example.2160p"), self.release, self.release]
+        with patch.object(queue_engine, "start_workers"), patch.object(queue_engine, "tasks", {}), \
+                patch.dict(queue_engine.pending_lists, download=["earlier"]):
+            await asyncio.gather(service.poll_once(bot, fetch), service.poll_once(bot, fetch))
+            await service.poll_once(bot, fetch)
+            task, = queue_engine.tasks.values()
+            self.assertEqual(task.args[-2:], (self.link, dest))
+            self.assertEqual(queue_engine.pending_lists["download"], [task.task_id, "earlier"])
+            self.assertTrue(task.kwargs["private_torrent"])
+            self.assertEqual(task.download_name, self.title)
+        self.assertFalse(service.pending(123, 123))
+        bot.send_message.assert_awaited_once()
+        self.assertNotIn("secret", str(bot.send_message.await_args) + service.path.read_text())
+
+    async def test_private_watch_wakes_on_add_and_honors_cancel_during_fetch(self):
+        self.enterContext(patch.dict(app.cfg.data["paths"], data_dir=str(self.root)))
+        service = self.tracker.ipt_watch
+        received, resume = asyncio.Event(), asyncio.Event()
+
+        async def fetch():
+            received.set()
+            await resume.wait()
+            return [self.release]
+
+        with patch("bot.download_handlers._enqueue_batch_downloads") as enqueue:
+            service.start(AsyncMock(), fetch)
+            self.addAsyncCleanup(service.stop)
+            await asyncio.sleep(0)
+            self.assertFalse(received.is_set())
+            await service.add(123, 123, "example", "1080p", self.root)
+            await asyncio.wait_for(received.wait(), 2)
+            key, = service.pending(123, 123)
+            self.assertTrue(await service.cancel(123, 123, key))
+            resume.set()
+            await asyncio.sleep(0)
+            await service.stop()
+            enqueue.assert_not_awaited()
 
     async def test_private_feed_rejects_detail_pages_and_hides_credentials(self):
         tracker = self.tracker

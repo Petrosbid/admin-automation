@@ -22,6 +22,7 @@ from services.automation_service import AutomationService
 from services.cuteftp_service import CuteFTPService
 from services.daily_activity_service import series_index_lines
 from services.downloader_service import DownloaderService, is_ipt_download
+from services.ipt_watch import IPTWatchService
 from services.nyaa_release import AUDIO_MISMATCH, DEFAULT_FEED_URL, episode_and_metadata, release_priority
 
 
@@ -52,6 +53,7 @@ class EZTVTrackerService:
         self._task: asyncio.Task | None = None
         self._running = False
         self.uindex = UIndexMonitor()
+        self.ipt_watch = IPTWatchService()
         self._poll_lock = asyncio.Lock()
         self._last_error_notice = 0.0
         self._last_cycle_message = 0.0
@@ -1804,6 +1806,7 @@ class EZTVTrackerService:
 
     def start(self, bot) -> None:
         self._running = True
+        self.ipt_watch.start(bot, self.fetch_iptorrents)
         if self._task is not None and not self._task.done():
             logging.info("EZTV tracker already running; duplicate start ignored.")
             return
@@ -1811,6 +1814,7 @@ class EZTVTrackerService:
 
     async def stop(self) -> None:
         self._running = False
+        await self.ipt_watch.stop()
         if self._task is not None and not self._task.done():
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)

@@ -30,6 +30,7 @@ from core.queue_manager import (
 )
 from services.downloader_service import DownloaderService, is_ipt_download
 from services.eztv_tracker_service import eztv_tracker_service
+from services.ipt_watch import parse_watch_query
 from services.hairmova import HAIRMOVA_HOSTS, HairmovaError, is_hairmova_link, resolve_hairmova
 from services.psa import PSAError, is_psa_link, resolve_psa
 from services.subtitle_service import SubtitleService
@@ -65,6 +66,7 @@ if "_ACTIVE_FULLHD_BATCH_MONITORS" not in globals():
 class DownloadStates(StatesGroup):
     waiting_direct_link = State()
     waiting_private_torrent = State()
+    waiting_private_watch = State()
     browsing_private_feed = State()
     waiting_remote_name = State()
     browsing_download_folder = State()
@@ -1904,7 +1906,14 @@ async def _render_download_folder_browser(
         "• برای دانلود در همین پوشه فعلی، دکمه **«📥 دانلود در همین پوشه فعلی»** را بزنید.\n"
         "• پس از اتمام دانلود، فایل به صورت خودکار (در صورت زیپ بودن اکسترکت شده)، بر اساس سرور اصلی تغییر نام می‌یابد و در همان پوشه در سرور آپلود می‌شود:"
     )
-    kb = download_folder_tree_browser_kb(subfolders, current_dir, is_root, page=page)
+    watch = data.get("ipt_watch")
+    if watch:
+        text = (
+            f"🔔 رصد خصوصی `{watch['title']} {watch['quality']}`\n"
+            f"📂 مقصد دانلود{page_badge}\n`{current_dir}`\n\n{list_block}\n\n"
+            "برای شروع رصد، «ثبت رصد در این پوشه» را بزنید."
+        )
+    kb = download_folder_tree_browser_kb(subfolders, current_dir, is_root, page=page, watch=bool(watch))
 
     if isinstance(target_msg_or_call, CallbackQuery):
         await target_msg_or_call.message.edit_text(text[:4000], reply_markup=kb, parse_mode="Markdown")
@@ -2177,7 +2186,7 @@ async def _apply_series_review(call, token, review):
 
 async def _enqueue_batch_downloads(
     bot: Bot, chat_id: int, targets: list[str], dest_dir: Path, telegram_file_id: str | None = None,
-    *, private_torrent: bool = False, release_title: str = "",
+    *, private_torrent: bool = False, release_title: str = "", priority_top: bool = False,
 ) -> list[str]:
     tasks = []
     total = len(targets)
@@ -2195,6 +2204,7 @@ async def _enqueue_batch_downloads(
             dest_dir,
             telegram_file_id=telegram_file_id,
             private_torrent=private_torrent,
+            priority_top=priority_top,
             batch_id=batch_id, defer_series_review=grouped,
             download_name=t_link if telegram_file_id else release_title,
         )
@@ -2214,6 +2224,7 @@ async def cb_direct_dl(call: CallbackQuery, state: FSMContext):
     await state.set_state(DownloadStates.waiting_direct_link)
     kb = InlineKeyboardBuilder()
     kb.row(InlineKeyboardButton(text="🔐 فهرست فیلم و سریال IPTorrents", callback_data="ipt:feed"))
+    kb.row(InlineKeyboardButton(text="🔔 رصد و دانلود خودکار IPTorrents", callback_data="ipt:watch:0"))
     kb.row(InlineKeyboardButton(text="🔐 ارسال لینک یا فایل تورنت خصوصی", callback_data="ipt:manual"))
     kb.row(InlineKeyboardButton(text="بازگشت", callback_data="menu:home"))
     await call.message.edit_text(
@@ -2227,6 +2238,57 @@ async def cb_direct_dl(call: CallbackQuery, state: FSMContext):
         "• برای سید مداوم، یکی از گزینه‌های تورنت خصوصی را انتخاب کنید.",
         parse_mode="Markdown", reply_markup=kb.as_markup(),
     )
+
+
+@router.callback_query(F.data.regexp(r"^ipt:watch:\d+(?::[a-f0-9]{12})?$"))
+async def cb_private_watch(call: CallbackQuery, state: FSMContext):
+    service = eztv_tracker_service.ipt_watch
+    _, _, page, *cancel = call.data.split(":")
+    chat_id, user_id = call.message.chat.id, call.from_user.id
+    notice = None
+    try:
+        if cancel:
+            removed = await service.cancel(chat_id, user_id, cancel[0])
+            notice = "رصد لغو شد." if removed else "این درخواست دیگر فعال نیست."
+        items = list(service.pending(chat_id, user_id).items())
+    except (OSError, ValueError):
+        return await call.answer("خواندن یا ذخیرهٔ فهرست رصد ناموفق بود.", show_alert=True)
+    await call.answer(notice)
+    await state.clear()
+    await state.set_state(DownloadStates.waiting_private_watch)
+    size = 8
+    pages = max(1, math.ceil(len(items) / size))
+    page = min(int(page), pages - 1)
+    lines = [
+        "🔔 رصد و دانلود خودکار IPTorrents",
+        "نام فیلم یا سریال و کیفیت را در یک خط بفرستید، سپس پوشهٔ مقصد را انتخاب کنید.",
+        "Dune 2021 2160p\nSeverance S02E03 FullHD",
+        "کیفیت‌ها: 2160p (4K)، 1080p (FullHD)، 720p و 480p",
+        f"RSS بلافاصله و سپس هر {service.interval} ثانیه بررسی می‌شود. "
+        "اولین مورد مطابق به ابتدای صف می‌رود و رصد پایان می‌یابد. "
+        "برای قسمت مشخص، شمارهٔ فصل و قسمت را هم بنویسید.",
+        f"در انتظار: {len(items)} مورد · صفحهٔ {page + 1} از {pages}",
+    ]
+    kb = InlineKeyboardBuilder()
+    for index, (key, item) in enumerate(items[page * size:(page + 1) * size], page * size + 1):
+        label = f"{item['title']} {item['quality']}"
+        lines.append(f"{index}. {label}\n📂 {item['destination'][-140:]}")
+        kb.row(InlineKeyboardButton(text=f"❌ لغو {index}. {label[:45]}", callback_data=f"ipt:watch:{page}:{key}"))
+    if pages > 1:
+        kb.row(*(InlineKeyboardButton(text=label, callback_data=f"ipt:watch:{number}")
+                 for number, label in ((page - 1, "قبلی"), (page + 1, "بعدی")) if 0 <= number < pages))
+    kb.row(InlineKeyboardButton(text="بازگشت", callback_data="menu:direct_dl"))
+    await call.message.edit_text("\n\n".join(lines), reply_markup=kb.as_markup(), parse_mode=None)
+
+
+@router.message(DownloadStates.waiting_private_watch)
+async def handle_private_watch(message: Message, state: FSMContext):
+    try:
+        title, quality = parse_watch_query(message.text or "")
+    except ValueError as exc:
+        return await message.answer(str(exc))
+    await state.update_data(ipt_watch=dict(title=title, quality=quality))
+    await _render_download_folder_browser(message, state, Path(cfg.get("paths", "workspace_dir")))
 
 
 @router.callback_query(F.data == "ipt:manual")
@@ -2484,6 +2546,25 @@ async def cb_dlnav_select_here(call: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     chosen_dir = Path(data.get("dl_browser_curr_dir", cfg.get("paths", "workspace_dir"))).resolve()
     chosen_dir.mkdir(parents=True, exist_ok=True)
+
+    if watch := data.get("ipt_watch"):
+        try:
+            added = await eztv_tracker_service.ipt_watch.add(
+                call.message.chat.id, call.from_user.id, watch["title"], watch["quality"], chosen_dir,
+            )
+        except (OSError, ValueError) as exc:
+            error = str(exc) if isinstance(exc, ValueError) else "ذخیرهٔ درخواست ناموفق بود."
+            return await call.answer(error[:190], show_alert=True)
+        await state.clear()
+        await call.answer()
+        kb = InlineKeyboardBuilder()
+        kb.row(InlineKeyboardButton(text="🔔 مشاهده، لغو یا افزودن رصد", callback_data="ipt:watch:0"))
+        kb.row(InlineKeyboardButton(text="منوی اصلی", callback_data="menu:home"))
+        status = "✅ رصد شروع شد." if added else "این درخواست از قبل فعال است."
+        return await call.message.edit_text(
+            f"{status}\n{watch['title']} {watch['quality']}\n📂 {chosen_dir}",
+            reply_markup=kb.as_markup(), parse_mode=None,
+        )
 
     targets = data.get("pending_direct_targets", [])
     if not targets and data.get("pending_direct_target"):

@@ -112,6 +112,7 @@ eztv_tracker:
   nyaa_feed_url: "https://nyaa.land/?page=rss"
   nyaa_fallback_feed_url: "https://nyaa.si/?page=rss"
   poll_interval_seconds: 300       # بررسی RSS هر ۵ دقیقه
+  ipt_watch_interval_seconds: 30   # فاصله بررسی درخواست‌های خصوصی فعال، حداقل ۱۰ ثانیه
   daily_report_time: "09:00"       # ساعت گزارش روزانه بر اساس timezone
   timezone: "Asia/Tehran"
   required_outputs:
