@@ -55,10 +55,37 @@ class EztvEditStates(StatesGroup):
     title = State()
     aliases = State()
     anime_audio = State()
+    torrent_source = State()
     season = State()
     next_episode = State()
     qualities = State()
     folders = State()
+
+
+def _source_label(show: dict[str, Any]) -> str:
+    if str(show.get("category", "")).casefold() == "anime":
+        return "Nyaa"
+    return eztv_tracker_service.TORRENT_SOURCES.get(show.get("torrent_source", "public"), "نامشخص")
+
+
+def _source_keyboard(show: dict[str, Any], index: int | None = None):
+    builder = InlineKeyboardBuilder()
+    for key, label in eztv_tracker_service.TORRENT_SOURCES.items():
+        mark = "✅ " if key == show.get("torrent_source", "public") else ""
+        callback = f"eztv:source:{key}" if index is None else f"eztv:set_source:{index}:{key}"
+        builder.row(InlineKeyboardButton(text=mark + label, callback_data=callback))
+    builder.row(InlineKeyboardButton(
+        text="انصراف", callback_data="eztv:cancel" if index is None else f"eztv:open:{index}",
+    ))
+    return builder.as_markup()
+
+
+SOURCE_PROMPT = (
+    "منبع دانلود خودکار این سریال را انتخاب کنید.\n\n"
+    "در حالت «عمومی و خصوصی» اگر هر دو نسخه موجود باشند، نسخهٔ عمومی اولویت دارد.\n"
+    "در حالت «فقط خصوصی» تا انتشار نسخهٔ منطبق در IPTorrents دانلودی شروع نمی‌شود.\n"
+    "فایل اصلی تورنت خصوصی برای سید در qBittorrent باقی می‌ماند."
+)
 
 
 def _is_admin(message: Message) -> bool:
@@ -185,6 +212,7 @@ async def _render_list(target: Message, page: int = 0, edit: bool = False):
                 f"{index}. <b>{html.escape(_show_title(show))}</b> "
                 f"— <code>{tag}</code> — "
                 f"{html.escape(_quality_text(show.get('qualities', [])))}"
+                f" — {_source_label(show)}"
             )
         lines.append(f"\nصفحه {page + 1} از {total_pages}")
     else:
@@ -250,6 +278,7 @@ async def _render_detail(target: Message, index: int, edit: bool = True):
         f"🎬 <b>{html.escape(_show_title(show))}</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"نوع: <b>{category_text}</b>\n"
+        f"منبع دانلود: <b>{_source_label(show)}</b>\n"
         f"{audio_line}"
         f"قسمت بعدی: <code>{episode_tag}</code>\n"
         f"نام‌های جایگزین: {html.escape(aliases_text)}\n"
@@ -263,6 +292,8 @@ async def _render_detail(target: Message, index: int, edit: bool = True):
     builder.row(
         InlineKeyboardButton(text="✏️ ویرایش مشخصات", callback_data=f"eztv:edit:{index}")
     )
+    if normalized_show["category"] == "Series":
+        builder.row(InlineKeyboardButton(text="🔐 تغییر منبع تورنت", callback_data=f"eztv:change_source:{index}"))
     builder.row(
         InlineKeyboardButton(text="🗑 حذف", callback_data=f"eztv:delete_ask:{index}"),
         InlineKeyboardButton(text="🔙 فهرست", callback_data=f"eztv:page:{index // PAGE_SIZE}"),
@@ -552,6 +583,8 @@ async def _save_wizard(call: CallbackQuery, state: FSMContext, release_days: lis
     draft["quality_folders"] = _default_folders(draft["category"], draft.get("quality_folders"))
     if draft["category"] == "Series":
         draft.pop("dual_audio", None)
+    else:
+        draft.pop("torrent_source", None)
 
     old_show = data.get("old_show", {})
     if mode == "edit" and isinstance(index, int) and 0 <= index < len(entries):
@@ -651,6 +684,24 @@ async def cb_eztv_manager(call: CallbackQuery, state: FSMContext):
         await _render_list(call.message, page=min(index // PAGE_SIZE, max(0, (len(entries) - 1) // PAGE_SIZE)), edit=True)
         return
 
+    if action in ("change_source", "set_source"):
+        entries = eztv_tracker_service.get_show_entries()
+        index = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else -1
+        if not 0 <= index < len(entries) or str(entries[index].get("category", "Series")).title() != "Series":
+            return await call.answer("این سریال دیگر در فهرست نیست.", show_alert=True)
+        show = entries[index]
+        if action == "change_source":
+            await call.message.edit_text(
+                f"{_show_title(show)}\n{SOURCE_PROMPT}", reply_markup=_source_keyboard(show, index),
+            )
+        else:
+            if len(parts) != 4 or parts[3] not in eztv_tracker_service.TORRENT_SOURCES:
+                return await call.answer("منبع نامعتبر است.", show_alert=True)
+            show["torrent_source"] = parts[3]
+            eztv_tracker_service.save_show_entries(entries)
+            await _render_detail(call.message, index)
+        return await call.answer()
+
     if action == "category":
         category = parts[2] if len(parts) > 2 else ""
         if category not in ("Series", "Anime"):
@@ -673,9 +724,18 @@ async def cb_eztv_manager(call: CallbackQuery, state: FSMContext):
             builder.row(InlineKeyboardButton(text="✖️ انصراف", callback_data="eztv:cancel"))
             await call.message.edit_text("زبان صدای این انیمه را انتخاب کنید.", reply_markup=builder.as_markup())
             return await call.answer()
-        await call.message.edit_text(
-            "✅ نوع محتوا: سریال"
-        )
+        await state.set_state(EztvEditStates.torrent_source)
+        await call.message.edit_text(SOURCE_PROMPT, reply_markup=_source_keyboard(draft))
+        return await call.answer()
+
+    if action == "source":
+        value = parts[2] if len(parts) > 2 else ""
+        if value not in eztv_tracker_service.TORRENT_SOURCES or await state.get_state() != EztvEditStates.torrent_source.state:
+            return await call.answer("انتخاب منبع معتبر نیست.", show_alert=True)
+        data = await state.get_data()
+        draft = {**data["draft"], "torrent_source": value}
+        await state.update_data(draft=draft)
+        await call.message.edit_text(f"✅ منبع دانلود: {_source_label(draft)}")
         await _prompt_season(call.message, state, data.get("eztv_mode") == "edit")
         return await call.answer()
 
@@ -887,7 +947,7 @@ async def cmd_eztv_status(message: Message):
         observed_text = "، ".join(_day_text(day) for day in observed) if observed else "ثبت نشده"
         lines.append(
             f"• <b>{html.escape(show['title'])}</b> "
-            f"<code>{tag}</code> — {html.escape(_quality_text(show['qualities']))}\n"
+            f"<code>{tag}</code> — {html.escape(_quality_text(show['qualities']))} — {_source_label(show)}\n"
             f"  روزهای انتشار: <b>{html.escape('، '.join(_day_text(day) for day in (show.get('release_days') or ([show.get('release_day')] if show.get('release_day') else []))) or 'نامشخص / متغیر')}</b> "
             f"(سابقه RSS: {html.escape(observed_text)})"
         )
@@ -932,7 +992,7 @@ async def cmd_eztv_check(message: Message):
         if "Series" in counts:
             stats = result["series_stats"]
             lines.extend([
-                f"انتشارهای سریال از EZTV و UIndex: {counts['Series']}",
+                f"تعداد موارد بررسی‌شده در منابع سریال: {counts['Series']}",
                 f"تطبیق نام با سریال‌های پیگیری‌شده: {stats['title']}",
                 f"با فصل، قسمت و لینک مناسب: {stats['eligible']}",
                 f"با کیفیت درخواستی: {stats['quality']}",

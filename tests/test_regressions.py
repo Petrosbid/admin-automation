@@ -160,6 +160,15 @@ class UIndexChecks(unittest.IsolatedAsyncioTestCase):
         from services import uindex_service as uindex
 
         self.monitor = uindex.UIndexMonitor()
+        self.session = self.enterContext(patch.object(uindex.aiohttp, "ClientSession"))
+        self.client = self.session.return_value.__aenter__.return_value = MagicMock()
+        self.client.get.return_value.__aenter__.return_value = MagicMock(
+            json=AsyncMock(return_value={"msg": "FlareSolverr is ready!"})
+        )
+        self.reply = AsyncMock(return_value={"status": "error"})
+        self.client.post.return_value.__aenter__.return_value = MagicMock(json=self.reply)
+        self.launch = self.enterContext(patch.object(uindex, "managed_process"))
+        self.track_children = self.enterContext(patch.object(uindex, "_track_solver_children"))
         self.monitor.proxy = "http://localhost:8080"
         self.enterContext(patch.object(uindex.ProxyManager, "get_proxy_url", return_value=self.monitor.proxy))
         page = self.monitor.page = AsyncMock()
@@ -173,7 +182,7 @@ class UIndexChecks(unittest.IsolatedAsyncioTestCase):
             self.now += seconds
 
         self.enterContext(patch.object(uindex, "time")).monotonic.side_effect = lambda: self.now
-        self.enterContext(patch.object(uindex, "asyncio")).sleep = advance
+        self.enterContext(patch.object(uindex, "asyncio", wraps=asyncio)).sleep = advance
 
     async def test_redesigned_listing(self):
         self.read.evaluate.return_value = ("""
@@ -187,6 +196,7 @@ class UIndexChecks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(release["title"], "Example")
         self.assertEqual(release["link"], "magnet:?xt=example")
         self.assertEqual(release["seeders"], 1234)
+        self.session.assert_not_called()
 
     async def test_auto_approval_during_redirect(self):
         from patchright.async_api import Error
@@ -198,6 +208,51 @@ class UIndexChecks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(releases[0]["title"], "Example")
         self.notify.assert_not_awaited()
         self.assertFalse(self.monitor.pending)
+        self.session.assert_not_called()
+
+    async def test_persistent_challenge_uses_existing_solver_and_caches_listing(self):
+        from services import uindex_service as uindex
+
+        self.read.evaluate.return_value = (None, True, "", "")
+        self.reply.return_value = {"status": "ok", "solution": {
+            "status": 200, "url": uindex.URL, "response": self.listing.replace(' class="sr-table"', ''),
+        }}
+        releases = await self.monitor.fetch(self.notify)
+        self.assertEqual(releases[0]["link"], "magnet:?xt=test")
+        self.assertEqual(await self.monitor.fetch(self.notify), releases)
+        self.client.post.assert_called_once_with("/v1", json={
+            "cmd": "request.get", "url": uindex.URL, "maxTimeout": 60000,
+            "proxy": {"url": self.monitor.proxy},
+        }, allow_redirects=False)
+        self.launch.assert_not_called()
+        self.track_children.assert_not_called()
+        self.notify.assert_not_awaited()
+        self.assertFalse(self.monitor.pending)
+
+    async def test_local_solver_is_cleaned_up_even_on_timeout(self):
+        from services import uindex_service as uindex
+
+        self.read.evaluate.return_value = (None, True, "", "")
+        self.reply.side_effect = TimeoutError()
+        self.enterContext(patch.object(uindex, "_solver_ready", side_effect=[False, True]))
+        self.enterContext(patch.object(Path, "is_file", return_value=True))
+        await self.monitor.fetch(self.notify)
+        self.launch.assert_called_once()
+        self.track_children.assert_called_once()
+        self.launch.return_value.__aexit__.assert_awaited_once()
+        self.notify.assert_awaited_once()
+        self.assertTrue(self.monitor.pending)
+
+    async def test_invalid_solver_page_rechecks_original_browser(self):
+        self.read.evaluate.side_effect = [(None, True, "", "")] * 61 + [(self.listing, False, "", "")]
+        self.reply.return_value = {"status": "ok", "solution": {
+            "status": 200, "response": "<title>Just a moment...</title>",
+        }}
+        releases = await self.monitor.fetch(self.notify)
+        self.assertEqual(releases[0]["title"], "Example")
+        self.reply.assert_awaited_once()
+        self.notify.assert_not_awaited()
+        self.assertFalse(self.monitor.pending)
 
     async def test_notify_once_after_full_challenge_wait_then_resume(self):
         self.read.evaluate.side_effect = lambda *a, **kw: (None, self.now >= 3, "", "")
@@ -206,6 +261,7 @@ class UIndexChecks(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.monitor.pending)
         await self.monitor.fetch(self.notify, force=True)
         self.notify.assert_awaited_once()
+        self.client.post.assert_called_once()
         self.read.evaluate.side_effect = None
         self.read.evaluate.return_value = (self.listing, False, "", "")
         self.assertEqual(len(await self.monitor.fetch(self.notify)), 1)
@@ -219,6 +275,7 @@ class UIndexChecks(unittest.IsolatedAsyncioTestCase):
             await self.monitor.fetch(self.notify)
         self.assertEqual(self.now, 10)
         self.notify.assert_not_awaited()
+        self.session.assert_not_called()
 
 
 class DailyReport(unittest.IsolatedAsyncioTestCase):
@@ -432,6 +489,38 @@ class BotRoutes(unittest.IsolatedAsyncioTestCase):
         self.assertIn("menu:queues", str(reply.reply_markup))
         self.assertIn("eztv:page:0", str(reply.reply_markup))
 
+    async def test_private_feed_uses_title_and_requires_destination(self):
+        mod = app.download_handlers_mod
+        item = {"title": "Example Movie 2160p", "link": "https://iptorrents.com/download.php/1?secret"}
+        with patch.object(mod.eztv_tracker_service, "fetch_iptorrents", return_value=[item]), \
+                patch.object(mod, "_enqueue_batch_downloads", return_value=["test"]) as enqueue:
+            menu, = await self.feed(callback="menu:direct_dl")
+            self.assertIn("ipt:feed", str(menu.reply_markup))
+            page = (await self.feed(callback="ipt:feed"))[-1]
+            self.assertIn(item["title"], page.text)
+            self.assertNotIn("secret", str(page))
+            await self.feed(callback="ipt:pick:0")
+            enqueue.assert_not_awaited()
+            await self.feed(callback="dlnav:select_here")
+            self.assertEqual(enqueue.await_args.args[2], [item["link"]])
+            self.assertTrue(enqueue.await_args.kwargs["private_torrent"])
+            self.assertEqual(enqueue.await_args.kwargs["release_title"], item["title"])
+
+    async def test_series_source_selection_and_quick_edit(self):
+        tracker = app.eztv_mod.eztv_tracker_service
+        entries = [dict(title="Example", category="Series", season=1, next_episode=1, qualities=["2160p"])]
+        with patch.object(tracker, "get_show_entries", side_effect=lambda: [dict(e) for e in entries]), \
+                patch.object(tracker, "save_show_entries") as save:
+            await self.feed(callback="eztv:add")
+            replies = await self.feed(callback="eztv:category:Series")
+            self.assertIn("eztv:source:both", str(replies[0].reply_markup))
+            replies = await self.feed(callback="eztv:source:private")
+            self.assertIn("فقط خصوصی", replies[0].text)
+            await self.feed(callback="eztv:open:0")
+            await self.feed(callback="eztv:change_source:0")
+            await self.feed(callback="eztv:set_source:0:both")
+            save.assert_called_once_with([{**entries[0], "torrent_source": "both"}])
+
     async def test_nonadmin_callback_is_blocked(self):
         reply, = await self.feed(callback="menu:settings", user=456)
         self.assertEqual(type(reply).__name__, "AnswerCallbackQuery")
@@ -513,6 +602,53 @@ class BotRoutes(unittest.IsolatedAsyncioTestCase):
         for part in ("%2e%2e", "a%2fb", "a%0d%0ab", "a%5cb"):
             self.assertIsNone(service.resolve_public_file(url.replace("Show", part)))
         self.assertIsNone(service.resolve_public_file(url + "/"))
+
+    async def test_psa_chat_and_download_prompt(self):
+        mod = app.download_handlers_mod
+        url = "https://psarips.is/goto/ABC/a+b/c=:xyz:80/a=="
+        target = "http://exeygo.com/link?a=b&c=d"
+        self.request.return_value = AsyncMock()
+        with patch.object(mod, "resolve_psa", return_value=target) as resolve:
+            for from_menu in (False, True):
+                if from_menu:
+                    await self.feed(callback="menu:direct_dl")
+                status, result = await self.feed(command=url)
+                self.assertIn("psa:cancel:", str(status.reply_markup))
+                self.assertEqual(result.text, target)
+                self.assertEqual(resolve.await_args.args[0], url)
+                self.assertNotIn(123, mod._PSA_JOBS)
+            for other in ("https://psarips.is/movie/example/", url.replace(".is/", ".is.invalid/")):
+                reply, = await self.feed(command=other)
+                self.assertIn("lnk:purpose:", str(reply.reply_markup))
+            mixed, = await self.feed(command=url + "\nhttps://other.test/movie.mkv")
+            self.assertIn("جداگانه", mixed.text)
+            self.assertEqual(resolve.await_count, 2)
+
+    async def test_psa_cancel_only_current_job(self):
+        mod = app.download_handlers_mod
+        url = "https://psarips.is/goto/ABC/test=="
+        status = AsyncMock()
+        self.request.return_value = status
+        started = asyncio.Event()
+
+        async def resolve(url, notify):
+            await notify("کپچا")
+            started.set()
+            await asyncio.Event().wait()
+
+        with patch.object(mod, "resolve_psa", side_effect=resolve):
+            job = asyncio.create_task(self.feed(command=url))
+            await asyncio.wait_for(started.wait(), 2)
+            first, notice = self.request.await_args_list
+            self.assertEqual(notice.args[1].text, "کپچا")
+            cancel = first.args[1].reply_markup.inline_keyboard[0][0].callback_data
+            await self.feed(callback="psa:cancel:old")
+            duplicate, = await self.feed(command=url)
+            self.assertIn("قبلی", duplicate.text)
+            await self.feed(callback=cancel)
+            await asyncio.wait_for(job, 2)
+        self.assertIn("لغو", status.edit_text.await_args.args[0])
+        self.assertNotIn(123, mod._PSA_JOBS)
 
     async def test_hairmova_link_from_chat_and_download_prompt(self):
         mod = app.download_handlers_mod
@@ -909,6 +1045,155 @@ class DownloadInputs(unittest.IsolatedAsyncioTestCase):
         one, two = await asyncio.gather(_save_torrent(message), _save_torrent(message))
         self.assertNotEqual(one.parent, two.parent)
         self.assertEqual(one.name, two.name)
+
+
+class PrivateTorrents(unittest.IsolatedAsyncioTestCase):
+    link = "https://iptorrents.com/download.php/12?passkey=secret"
+    title = "Example.S01E02.1080p.WEB.H264"
+
+    def setUp(self):
+        from services.eztv_tracker_service import EZTVTrackerService
+        self.tracker = EZTVTrackerService()
+        self.show = dict(title="Example", season=1, next_episode=2, category="Series", qualities=["fullhd_h264"])
+        self.release = dict(id="ipt:test", source="IPTorrents", title=self.title, link=self.link)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.dict(os.environ, IPTORRENTS_RSS_URL="https://iptorrents.com/t.rss?token=secret"))
+
+    async def test_private_feed_rejects_detail_pages_and_hides_credentials(self):
+        tracker = self.tracker
+        items = tracker._parse_feed(f"""<rss><channel>
+            <item><title>{self.title}</title><guid>{self.link}</guid><link>{self.link}</link></item>
+            <item><title>Movie 2160p</title><enclosure url="https://iptorrents.com/download.php/34/movie.torrent?a"/></item>
+            <item><title>Info</title><link>https://iptorrents.com/details.php?id=1</link></item>
+            <item><title>Other</title><link>https://example.test/a.torrent</link></item>
+        </channel></rss>""")
+        with patch.object(tracker, "_fetch_feed_url", return_value=items):
+            releases = await tracker.fetch_iptorrents()
+        self.assertEqual(len(releases), 2)
+        self.assertNotIn("secret", releases[0]["id"])
+        self.assertEqual(releases[0]["source"], "IPTorrents")
+        with patch.object(tracker, "_fetch_feed_url", side_effect=RuntimeError("secret")):
+            with self.assertRaises(RuntimeError) as failure:
+                await tracker.fetch_iptorrents()
+            self.assertNotIn("secret", str(failure.exception))
+
+    async def test_strict_source_title_episode_and_quality_matching(self):
+        match = self.tracker._show_releases
+        private = dict(self.show, torrent_source="private")
+        public = dict(id="other", title=self.title, link="magnet:?xt=test")
+        self.assertFalse(match(self.show, [self.release], 2))
+        self.assertFalse(match(private, [public], 2))
+        self.assertFalse(match(private, [dict(self.release, seeders=0)], 2))
+        for title in ("Example.2026.1080p.H264", "Example.S01E02-E03.1080p.H264",
+                      "Example.S02E02.1080p.H264", "Example.S01E01.1080p.H264",
+                      "Example.S01E02.1080p.HEVC", "Example.UK.S01E02.1080p.H264"):
+            self.assertFalse(match(private, [dict(self.release, title=title)], 2), title)
+        self.assertEqual(match(private, [self.release], 2)[0][2:], (2, ["fullhd_h264"]))
+        both = match(dict(self.show, torrent_source="both"), [self.release, public], 2)
+        self.assertEqual(both[0][1], public)
+
+    async def test_poll_only_requests_private_feed_on_opt_in_and_deduplicates(self):
+        from services.eztv_tracker_service import queue_engine
+        t = self.tracker
+        state = {}
+        self.enterContext(patch.object(t, "get_show_entries", return_value=[self.show]))
+        for method, result in (
+            ("_load_state", state), ("_save_state", None), ("_sync_server_progress", None),
+            ("_episode_status", {"complete": False}), ("_prepare_season", self.root),
+            ("_resolve_quality_folder", self.root), ("_episode_folder_presence", ([], [], True)),
+        ):
+            self.enterContext(patch.object(t, method, return_value=result))
+        feed = self.enterContext(patch.object(t, "fetch_iptorrents", return_value=[self.release, self.release]))
+        self.enterContext(patch.object(t.uindex, "fetch", return_value=[]))
+        public = self.enterContext(patch.object(t, "_fetch_feed", return_value=[]))
+        queue = self.enterContext(patch.object(queue_engine, "add_task", return_value=MagicMock(task_id="test")))
+        await t.poll_once(None, False)
+        feed.assert_not_awaited()
+        queue.assert_not_awaited()
+        self.show["torrent_source"] = "private"
+        result = await t.poll_once(None, False)
+        self.assertEqual(len(result["queued"]), 1)
+        feed.assert_awaited_once()
+        public.assert_awaited_once()
+        queue.assert_awaited_once()
+        self.assertIn(self.link, queue.await_args.args)
+        self.assertTrue(queue.await_args.kwargs["private_torrent"])
+        self.assertNotIn("secret", str(state))
+
+    async def test_private_webui_keeps_seed_and_processing_changes_only_copy(self):
+        from bot import download_handlers as mod
+        session = AsyncMock()
+        response = AsyncMock(status=200)
+        response.text.return_value = "Ok."
+        session.get.return_value = response
+        seed = None
+
+        async def post(url, data):
+            nonlocal seed
+            if url.endswith("/add"):
+                fields = {field[0]["name"]: field[2] for field in data._fields}
+                self.assertEqual(fields["ratioLimit"], "-1")
+                seed = Path(fields["savepath"]) / "Example.S01E02.mkv"
+                seed.write_bytes(b"original")
+                response.json.return_value = [{"hash": "a" * 40, "progress": 1, "save_path": str(seed.parent)}]
+            return response
+
+        response.json.return_value = []
+        session.post.side_effect = post
+
+        async def clean(path, callback):
+            path.write_bytes(b"processed")
+
+        dest = self.root / "Example" / "S01" / "FullHD"
+        with patch("aiohttp.ClientSession") as client, patch.object(mod.MKVService, "clean_raw_episode", clean), \
+                patch.object(mod.eztv_tracker_service, "record_manual_video"):
+            client.return_value.__aenter__.return_value = session
+            videos = await mod._smart_download_pipeline_job(AsyncMock(), 123, self.link, dest, defer_series_review=True)
+        self.assertEqual([x.args[0].rsplit("/", 1)[-1] for x in session.post.await_args_list], ["login", "add"])
+        self.assertEqual(seed.read_bytes(), b"original")
+        self.assertEqual(videos[0].read_bytes(), b"processed")
+        self.assertEqual(videos[0].parent, dest)
+
+    async def test_cancellation_during_copy_preserves_seed_and_cleans_staging(self):
+        import threading
+        from bot import download_handlers as mod
+        copying, finish = threading.Event(), threading.Event()
+        original = shutil.copytree
+        paths = []
+
+        async def submit(target, folder, progress, **kwargs):
+            (folder / "test.mkv").write_bytes(b"seed")
+
+        def copy(source, dest, **kwargs):
+            paths.extend([source, dest])
+            copying.set()
+            finish.wait(5)
+            return original(source, dest, **kwargs)
+
+        with patch.object(mod.DownloaderService, "_download_qbt_webui_api", submit), \
+                patch.object(shutil, "copytree", copy):
+            task = asyncio.create_task(mod._smart_download_pipeline_job(AsyncMock(), 123, self.link, self.root))
+            self.assertTrue(await asyncio.to_thread(copying.wait, 3))
+            task.cancel()
+            await asyncio.sleep(0)
+            finish.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        seed, staging = paths
+        self.assertEqual((seed / "test.mkv").read_bytes(), b"seed")
+        self.assertFalse(staging.exists())
+
+    async def test_private_file_never_falls_back_to_nonseeding_client(self):
+        from services.downloader_service import DownloaderService as service
+        torrent = self.root / "file.torrent"
+        torrent.write_bytes(b"d4:infod7:privatei1eee")
+        with patch.object(service, "_download_qbt_webui_api", side_effect=RuntimeError("secret")), \
+                patch.object(service, "_download_qbt_cli") as cli, patch.object(service, "_download_aria2") as aria:
+            with self.assertRaises(RuntimeError) as failure:
+                await service.download(str(torrent), self.root)
+            self.assertNotIn("secret", str(failure.exception))
+            cli.assert_not_awaited()
+            aria.assert_not_awaited()
 
 
 class TorrentCancellation(unittest.IsolatedAsyncioTestCase):

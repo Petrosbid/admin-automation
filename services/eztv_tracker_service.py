@@ -4,6 +4,7 @@ import hashlib
 import html
 import json
 import logging
+import os
 import re
 import statistics
 import time
@@ -20,7 +21,7 @@ from core.queue_manager import download_display_name, queue_engine
 from services.automation_service import AutomationService
 from services.cuteftp_service import CuteFTPService
 from services.daily_activity_service import series_index_lines
-from services.downloader_service import DownloaderService
+from services.downloader_service import DownloaderService, is_ipt_download
 from services.nyaa_release import AUDIO_MISMATCH, DEFAULT_FEED_URL, episode_and_metadata, release_priority
 
 
@@ -31,6 +32,7 @@ class EZTVTrackerService:
     """RSS watcher for explicitly configured shows and expected SxxEyy releases."""
 
     QUALITY_KEYS = ("fullhd_h264", "480p", "2160p")
+    TORRENT_SOURCES = {"public": "فقط عمومی", "both": "عمومی و خصوصی", "private": "فقط خصوصی"}
     ANIME_QUALITY_KEYS = (*QUALITY_KEYS, "fullhd_x265")
     VIDEO_EXTENSIONS = DownloaderService.VIDEO_EXTENSIONS
     MAX_SEEN_IDS = 2500
@@ -288,12 +290,16 @@ class EZTVTrackerService:
             ] if isinstance(raw.get("qualities", []), list) else []
             if not qualities:
                 continue
+            source = str(raw.get("torrent_source", "public"))
+            if category == "Series" and source not in self.TORRENT_SOURCES:
+                continue
             result.append({
                 **raw,
                 "title": title,
                 "season": season,
                 "next_episode": configured_episode,
                 "category": category,
+                "torrent_source": source if category == "Series" else "public",
                 "dual_audio": raw.get("dual_audio") is True,
                 "qualities": list(dict.fromkeys(qualities)),
                 "aliases": [str(x).strip() for x in raw.get("aliases", []) if str(x).strip()]
@@ -440,6 +446,9 @@ class EZTVTrackerService:
                 magnet_link = guid
             if magnet_link:
                 link = magnet_link
+            # IPT may put the signed download in the link and a details page in the enclosure.
+            if is_ipt_download(item_link):
+                link = item_link
             item_id = guid or magnet_link or item_link or f"{title}|{pubdate_raw}"
             if not link:
                 for child in item.iter():
@@ -467,6 +476,24 @@ class EZTVTrackerService:
                 "seeders": int(seeders) if seeders.isascii() and seeders.isdecimal() else None,
             })
         return parsed
+
+    async def fetch_iptorrents(self) -> list[dict[str, Any]]:
+        url = os.environ.get("IPTORRENTS_RSS_URL", "").strip()
+        if not url:
+            raise RuntimeError("آدرس RSS خصوصی در فایل .env تنظیم نشده است.")
+        try:
+            items = await self._fetch_feed_url(url)
+        except Exception as exc:
+            # HTTP errors can contain the entire feed URL including the passkey.
+            raise RuntimeError(f"خواندن RSS خصوصی ناموفق بود ({type(exc).__name__}).") from None
+        releases = []
+        for item in items:
+            if not is_ipt_download(item["link"]):
+                continue
+            # GUIDs often contain the signed URL. Only store a digest in tracker state.
+            digest = hashlib.sha256(item["id"].encode()).hexdigest()
+            releases.append({**item, "id": f"ipt:{digest}", "source": "IPTorrents"})
+        return releases
 
     async def _fetch_feed(self, category: str = "Series") -> list[dict[str, Any]]:
         config = self.get_config()
@@ -501,8 +528,17 @@ class EZTVTrackerService:
 
     def _show_releases(self, show: dict[str, Any], releases: list[dict[str, Any]], first_episode: int, stats=None):
         matches = []
+        source = show.get("torrent_source", "public")
         for release in releases:
             title = release["title"]
+            private = release.get("source") == "IPTorrents"
+            if private:
+                if show["category"] != "Series" or source not in ("private", "both"):
+                    continue
+                if release.get("seeders") == 0 or not is_ipt_download(release["link"]):
+                    continue
+            elif source == "private" or is_ipt_download(release["link"]):
+                continue
             priority = (0, False, 0)
             if show["category"] == "Anime":
                 anime_match = episode_and_metadata(title, show)
@@ -513,7 +549,7 @@ class EZTVTrackerService:
                 if priority is None:
                     continue
             else:
-                if not self._matches_show(title, show):
+                if not self._matches_show(title, show, exact=private):
                     continue
                 if stats is not None:
                     stats["title"] += 1
@@ -535,19 +571,25 @@ class EZTVTrackerService:
                     priority = (0, seeds is not None, seeds or 0)
                 matches.append((priority, release, episode, qualities))
 
-        matches.sort(key=lambda match: match[0], reverse=True)
+        # Prefer a matching public release to avoid an unnecessary second seed.
+        matches.sort(key=lambda match: (match[1].get("source") != "IPTorrents", match[0]), reverse=True)
         return matches
 
     @classmethod
-    def _matches_show(cls, release_title: str, show: dict[str, Any]) -> bool:
+    def _matches_show(cls, release_title: str, show: dict[str, Any], *, exact: bool = False) -> bool:
         def normalize(value: str) -> str:
             value = value.casefold().replace("'", "").replace("’", "")
             return re.sub(r"[^a-z0-9]+", " ", value).strip()
 
+        if exact:
+            # Require the entire name preceding the episode marker in a mixed feed.
+            release_title = re.split(r"(?i)(?<![a-z0-9])(?:s\d{1,2}[ ._-]*e\d+|\d{1,2}x\d+)", release_title)[0]
         normalized_title = normalize(release_title)
         candidates = [show["title"], *show.get("aliases", [])]
         for candidate in candidates:
             normalized_candidate = normalize(candidate)
+            if exact and normalized_title != normalized_candidate:
+                continue
             if normalized_candidate and re.search(
                 r"(?<![a-z0-9])" + re.escape(normalized_candidate) + r"(?![a-z0-9])",
                 normalized_title,
@@ -960,6 +1002,7 @@ class EZTVTrackerService:
         expected_episode_tag: str,
         anime_show: dict[str, Any] | None = None,
         progress_callback=None,
+        *, private_torrent: bool = False,
     ):
         from bot.download_handlers import _smart_download_pipeline_job
         return await _smart_download_pipeline_job(
@@ -971,6 +1014,7 @@ class EZTVTrackerService:
             automated_background=True,
             expected_episode_tag=expected_episode_tag,
             anime_show=anime_show,
+            private_torrent=private_torrent,
         )
 
     async def _queue_release(
@@ -1038,6 +1082,7 @@ class EZTVTrackerService:
             destination,
             self._episode_tag(show["season"], episode),
             anime_show,
+            private_torrent=source == "IPTorrents",
             notify_completion=False,
             download_name=str(release.get("title") or ""),
         )
@@ -1135,8 +1180,13 @@ class EZTVTrackerService:
 
             await self._sync_server_progress(shows, datetime.now(self._timezone()))
             shows = self.get_shows()
-            categories = list(dict.fromkeys(show["category"] for show in shows))
+            categories = list(dict.fromkeys(
+                show["category"] for show in shows if show.get("torrent_source") != "private"
+            ))
             requests = [self._fetch_feed(category) for category in categories]
+            if any(show.get("torrent_source") in ("private", "both") for show in shows):
+                categories.append("IPTorrents")
+                requests.append(self.fetch_iptorrents())
             if force_uindex or "Series" in categories:
                 categories.append("UIndex")
                 requests.append(self.uindex.fetch(
@@ -1159,7 +1209,7 @@ class EZTVTrackerService:
                 else:
                     if category == "UIndex":
                         uindex_count = len(result)
-                    group = "Series" if category == "UIndex" else category
+                    group = "Series" if category in ("UIndex", "IPTorrents") else category
                     releases_by_category.setdefault(group, []).extend(result)
             uindex_status = {"uindex_count": uindex_count, "uindex_pending": self.uindex.pending}
             if not shows:
@@ -1742,7 +1792,9 @@ class EZTVTrackerService:
                 interval = 300
             interval = max(60, min(interval, 24 * 60 * 60))
             interval = min(interval, max(0, next_sync.timestamp() - time.time()))
-            if self.uindex.next_check and any(show["category"] == "Series" for show in self.get_shows()) and config.get("enabled", True):
+            if self.uindex.next_check and any(
+                show["category"] == "Series" and show["torrent_source"] != "private" for show in self.get_shows()
+            ) and config.get("enabled", True):
                 interval = min(interval, max(1, self.uindex.next_check - time.monotonic()))
             try:
                 await asyncio.sleep(interval)

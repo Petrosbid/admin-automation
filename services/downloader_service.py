@@ -5,8 +5,11 @@ import os
 import re
 import shutil
 import time
+import uuid
+from contextlib import suppress
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlsplit
 import aiohttp
 import gdown
 from core.config_loader import cfg
@@ -19,6 +22,27 @@ from services.fileq_service import download_fileq, is_fileq_url
 
 class _TorrentAlreadySubmittedError(RuntimeError):
     """The torrent was accepted by qBittorrent; do not fall back and start a duplicate download."""
+
+
+def is_ipt_download(target: str) -> bool:
+    try:
+        url = urlsplit(target.strip())
+    except ValueError:
+        return False
+    return (
+        url.scheme == "https"
+        and url.hostname in {"iptorrents.com", "www.iptorrents.com"}
+        and not url.username
+        and bool(re.search(r"(?i)(?:^/download(?:\.php)?(?:/|$)|\.torrent$)", url.path))
+    )
+
+
+def _local_torrent(target: str) -> Path | None:
+    if target.lower().endswith(".torrent") and not target.lower().startswith(("http:", "https:", "magnet:")):
+        path = Path(target)
+        if path.is_file():
+            return path
+    return None
 
 
 class DownloaderService:
@@ -88,7 +112,7 @@ class DownloaderService:
     @staticmethod
     def is_torrent_target(target: str) -> bool:
         t_low = target.lower().strip()
-        if t_low.startswith("magnet:?"):
+        if t_low.startswith("magnet:?") or is_ipt_download(target):
             return True
         if t_low.split("?")[0].endswith(".torrent"):
             return True
@@ -105,11 +129,18 @@ class DownloaderService:
             cls,
             url_or_magnet: str,
             dest_dir: Path,
-            progress_callback: Callable[[str], None] = None
+            progress_callback: Callable[[str], None] = None,
+            *, private_torrent: bool = False,
     ) -> Path:
         dest_dir.mkdir(parents=True, exist_ok=True)
         target = url_or_magnet.strip()
         url_lower = target.lower()
+
+        local = _local_torrent(target)
+        # A private .torrent contains the bencoded private=1 flag. Err on the
+        # side of keeping data if the same marker also occurs in another field.
+        if private_torrent or is_ipt_download(target) or (local and b"7:privatei1e" in local.read_bytes()):
+            return await cls._download_private_torrent(target, dest_dir, progress_callback)
 
         if is_fileq_url(target):
             return await download_fileq(target, dest_dir, progress_callback)
@@ -144,8 +175,39 @@ class DownloaderService:
                 logging.warning(f"aria2c failed ({aria_err}), falling back to direct HTTP stream download...")
                 return await cls._download_http_direct(target, dest_dir, progress_callback)
 
+    @classmethod
+    async def _download_private_torrent(cls, target: str, dest_dir: Path, progress_callback) -> Path:
+        # qBittorrent owns this directory. The pipeline can freely modify or
+        # discard its separate working copy, even on cancellation or rejection.
+        seed_dir = cfg.data_dir / "_seeding" / uuid.uuid4().hex
+        seed_dir.mkdir(parents=True)
+        try:
+            await cls._download_qbt_webui_api(target, seed_dir, progress_callback, keep_seeding=True)
+        except Exception as exc:
+            # Never pass a private link to a command line or a non-seeding fallback.
+            raise RuntimeError(f"دانلود خصوصی با qBittorrent WebUI ناموفق بود. ({type(exc).__name__})") from None
+        finally:
+            # Only an empty directory from a failed/cancelled submission can go.
+            with suppress(OSError):
+                seed_dir.rmdir()
+        if progress_callback:
+            progress_callback("دانلود کامل شد. در حال کپی برای پردازش؛ سید در qBittorrent ادامه دارد.")
+        copying = asyncio.create_task(asyncio.to_thread(
+            shutil.copytree, seed_dir, dest_dir, dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns("*.!qB", ".*.parts"),
+        ))
+        try:
+            await asyncio.shield(copying)
+        except asyncio.CancelledError:
+            # A filesystem worker cannot be cancelled mid-write. Do not let
+            # the pipeline remove its staging directory while it is still busy.
+            with suppress(OSError):
+                await copying
+            raise
+        return dest_dir
+
     @staticmethod
-    async def _run_qbt_download(dest_dir, list_torrents, add, remove, progress_callback):
+    async def _run_qbt_download(dest_dir, list_torrents, add, remove, progress_callback, *, keep_seeding=False):
         """Track only a new torrent in this job's private staging directory."""
         dest_key = os.path.normcase(os.path.normpath(str(dest_dir.resolve())))
         before = {item["hash"].casefold() for item in await list_torrents()}
@@ -167,9 +229,15 @@ class DownloaderService:
             async with asyncio.timeout(90 if not matched_hash else 10):
                 while True:
                     try:
-                        if not matched_hash:
+                        if matched_hash and keep_seeding:
+                            item = next((t for t in await list_torrents() if t["hash"] == matched_hash), None)
+                            if not item or float(item.get("progress", 0)) >= 1:
+                                return
+                        elif not matched_hash:
                             item = await find_new()
                             if item:
+                                if keep_seeding and float(item.get("progress", 0)) >= 1:
+                                    return
                                 matched_hash = item["hash"]
                         if matched_hash:
                             await remove(matched_hash, True)
@@ -195,12 +263,17 @@ class DownloaderService:
                     speed = float(item.get("dlspeed", 0)) / (1024 * 1024)
                     if progress_callback:
                         progress_callback(f"{progress:.1f}% | سرعت: {speed:.2f} MB/s ({name[:25]})")
-                    if progress >= 100:
+                    if (progress >= 100 and not item.get("amount_left")
+                            and item.get("state") not in {"moving", "checkingUP", "checkingDL", "checkingResumeData"}):
+                        if keep_seeding:
+                            return dest_dir
                         await remove(matched_hash, False)
                         break
                     await asyncio.sleep(3)
                     item = next((t for t in await list_torrents()
                                  if t["hash"].casefold() == matched_hash.casefold()), None)
+                if item is None:
+                    raise RuntimeError("تورنت پیش از تأیید تکمیل دانلود از qBittorrent حذف شد.")
             except Exception as exc:
                 # A fallback after submission would start a second download.
                 raise _TorrentAlreadySubmittedError(
@@ -216,7 +289,8 @@ class DownloaderService:
 
     @classmethod
     async def _download_qbt_webui_api(
-            cls, target: str, dest_dir: Path, progress_callback: Callable[[str], None] = None
+            cls, target: str, dest_dir: Path, progress_callback: Callable[[str], None] = None,
+            *, keep_seeding: bool = False,
     ) -> Path:
         settings = cfg.get("qbittorrent") or {}
         base = str(settings.get("webui_url", "http://127.0.0.1:8080")).rstrip("/") + "/api/v2"
@@ -243,8 +317,12 @@ class DownloaderService:
             data.add_field("savepath", str(dest_dir.resolve()))
             data.add_field("sequentialDownload", "true")
             data.add_field("firstLastPiecePrio", "true")
-            if target.lower().endswith(".torrent") and Path(target).is_file():
-                path = Path(target)
+            if keep_seeding:
+                for field in ("ratioLimit", "seedingTimeLimit", "inactiveSeedingTimeLimit"):
+                    data.add_field(field, "-1")
+                for field in ("autoTMM", "stopped", "paused", "useDownloadPath"):
+                    data.add_field(field, "false")
+            if path := _local_torrent(target):
                 data.add_field("torrents", path.read_bytes(), filename=path.name,
                                content_type="application/x-bittorrent")
             else:
@@ -252,7 +330,7 @@ class DownloaderService:
 
             async def add():
                 response = await session.post(f"{base}/torrents/add", data=data)
-                if response.status != 200 or (await response.text()).strip() == "Fails.":
+                if response.status not in (200, 202) or (await response.text()).strip() == "Fails.":
                     raise RuntimeError(f"qBittorrent add failed (HTTP {response.status})")
 
             async def remove(torrent_hash, delete_files):
@@ -263,7 +341,9 @@ class DownloaderService:
                     raise RuntimeError(f"qBittorrent delete HTTP {response.status}")
                 await response.read()
 
-            return await cls._run_qbt_download(dest_dir, list_torrents, add, remove, progress_callback)
+            return await cls._run_qbt_download(
+                dest_dir, list_torrents, add, remove, progress_callback, keep_seeding=keep_seeding,
+            )
 
     @classmethod
     async def _download_qbt_cli(

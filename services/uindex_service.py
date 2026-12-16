@@ -1,6 +1,13 @@
 import asyncio
+import logging
+import os
+import subprocess
 import time
+from contextlib import AsyncExitStack
+from pathlib import Path
+from urllib.parse import urlsplit
 
+import aiohttp
 from bs4 import BeautifulSoup
 from patchright.async_api import Error as BrowserError
 from patchright.async_api import async_playwright
@@ -8,6 +15,7 @@ from patchright.async_api import TimeoutError as BrowserTimeoutError
 
 from core.config_loader import cfg
 from core.proxy_manager import ProxyManager
+from services.process_utils import managed_process
 
 
 URL = "https://uindex.org/search.php?c=2"
@@ -44,6 +52,87 @@ def parse_listing(table):
                              link=magnet["href"], seeders=int(seeds) if seeds.isdecimal() else None,
                              published_at=None, source="UIndex"))
     return releases
+
+
+async def _solver_ready(client):
+    try:
+        async with client.get("/", timeout=3, allow_redirects=False) as response:
+            response.raise_for_status()
+            info = await response.json()
+    except aiohttp.ClientConnectorError:
+        return False
+    if not isinstance(info, dict) or "FlareSolverr" not in str(info.get("msg")):
+        raise RuntimeError("Unexpected service on the FlareSolverr port")
+    return True
+
+
+def _track_solver_children(stack, pid):
+    """Include Chromium and its driver in cleanup if a request is cancelled or times out."""
+    if os.name != "nt":
+        return
+    import win32api
+    import win32con
+    import win32job
+
+    job = win32job.CreateJobObject(None, "")
+    stack.callback(job.Close)
+    info_class = win32job.JobObjectExtendedLimitInformation
+    limits = win32job.QueryInformationJobObject(job, info_class)
+    limits["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    win32job.SetInformationJobObject(job, info_class, limits)
+    handle = win32api.OpenProcess(win32con.PROCESS_SET_QUOTA | win32con.PROCESS_TERMINATE, False, pid)
+    try:
+        win32job.AssignProcessToJobObject(job, handle)
+    finally:
+        handle.Close()
+
+
+async def _fetch_with_flaresolverr(proxy):
+    port = int(cfg.get("uindex", "flaresolverr_port", 8191))
+    timeout = aiohttp.ClientTimeout(total=70, sock_connect=3)
+    async with aiohttp.ClientSession(f"http://127.0.0.1:{port}", timeout=timeout) as client, AsyncExitStack() as stack:
+        # A running instance may belong to Prowlarr. Only stop a process we started.
+        if not await _solver_ready(client):
+            exe = Path(cfg.get("paths", "flaresolverr_bin", "tools/flaresolverr/flaresolverr.exe"))
+            exe = (cfg.config_path.parent / exe).resolve()
+            if not exe.is_file():
+                raise FileNotFoundError(exe)
+            env = {key: value for key, value in os.environ.items()
+                   if not key.startswith(("TELEGRAM_", "FTP_", "QBITTORRENT_"))}
+            env.update(HOST="127.0.0.1", PORT=str(port), LOG_LEVEL="warning")
+            proc = await stack.enter_async_context(managed_process(
+                str(exe), cwd=exe.parent,
+                env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ))
+            _track_solver_children(stack, proc.pid)
+            # First start can include downloading the matching Chrome driver.
+            async with asyncio.timeout(90):
+                while not await _solver_ready(client):
+                    if proc.returncode is not None:
+                        raise RuntimeError("FlareSolverr exited during startup")
+                    await asyncio.sleep(0.5)
+
+        payload = {"cmd": "request.get", "url": URL, "proxy": {"url": proxy}, "maxTimeout": 60000}
+        async with client.post("/v1", json=payload, allow_redirects=False) as response:
+            response.raise_for_status()
+            data = await response.json()
+
+    solution = data.get("solution") if isinstance(data, dict) and data.get("status") == "ok" else None
+    if not isinstance(solution, dict) or solution.get("status") != 200:
+        raise RuntimeError("FlareSolverr did not return a successful response")
+    html = solution.get("response")
+    if not isinstance(html, str) or urlsplit(solution.get("url") or URL).hostname != urlsplit(URL).hostname:
+        raise RuntimeError("Unexpected UIndex response")
+    doc = BeautifulSoup(html, "html.parser")
+    table = doc.select_one(TABLE_SELECTOR)
+    if table is None:
+        row = doc.select_one('tr:has(a[href^="/details.php?id="]):has(a[href^="magnet:?xt="])')
+        table = row.find_parent("table") if row else None
+    if table is None:
+        raise RuntimeError("Missing UIndex listing in FlareSolverr response")
+    return table
 
 
 class UIndexMonitor:
@@ -126,10 +215,18 @@ class UIndexMonitor:
                 raise
             status = response.status if response else None
         table = await self._wait_for_listing(status)
+        if table is None and not self.pending:
+            try:
+                table = await _fetch_with_flaresolverr(proxy)
+            except Exception as exc:
+                # The optional solver (including Windows process setup) must not block manual approval.
+                logging.warning("UIndex: FlareSolverr failed (%s), checking browser again", type(exc).__name__)
+                # The original page may have finished verification while the solver ran.
+                self.pending = True
+                table = await self._wait_for_listing(status)
+                if table is None:
+                    await notify("تأیید خودکار UIndex با FlareSolverr انجام نشد. لطفاً Cloudflare را در پنجره مرورگر UIndex روی دستگاه ربات تأیید کنید.")
         if table is None:
-            if not self.pending:
-                await notify("پس از ۳۰ ثانیه، تأیید خودکار Cloudflare انجام نشد. برای ادامه پایش UIndex، تأیید را در پنجره مرورگر UIndex روی دستگاه ربات انجام دهید.")
-            self.pending = True
             return []
         self.pending = False
         self.releases = parse_listing(table)

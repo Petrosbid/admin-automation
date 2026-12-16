@@ -7,6 +7,9 @@ proxy:
   # مثال: socks5://127.0.0.1:10808 یا http://127.0.0.1:10809
   url: "socks5://127.0.0.1:10808"
 
+uindex:
+  flaresolverr_port: 8191  # پورت محلی سرویس مشترک با Prowlarr
+
 concurrency:
   handbrake_workers: 3
   mkvtoolnix_workers: 1
@@ -44,6 +47,7 @@ paths:
   data_dir: "C:\\MediaBot\\mediabot-data"
   presets_dir: "C:\\MediaBot\\presets"
   aria2c_bin: "C:\\Tools\\aria2\\aria2c.exe"
+  flaresolverr_bin: "tools/flaresolverr/flaresolverr.exe"
   mkvmerge_bin: "E:\\MKVToolNix\\mkvmerge.exe"
   mkvextract_bin: "E:\\MKVToolNix\\mkvextract.exe"
   handbrake_bin: "C:\\Program Files\\HandBrakeCLI\\HandBrakeCLI.exe"
@@ -119,6 +123,7 @@ eztv_tracker:
   #   - title: "Example Show"
   #     aliases: ["Example.Show"]
   #     category: "Series"          # Series یا Anime
+  #     torrent_source: public      # public / both / private (Series only)
   #     season: 2
   #     next_episode: 4             # فقط S02E04 و کیفیت‌های مربوط به آن دانلود می‌شود
   #     release_days: ["Thursday", "Saturday"]  # چند روز انتشار در هفته

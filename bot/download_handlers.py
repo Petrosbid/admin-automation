@@ -28,9 +28,10 @@ from core.queue_manager import (
     set_download_batch,
     set_download_work_dir,
 )
-from services.downloader_service import DownloaderService
+from services.downloader_service import DownloaderService, is_ipt_download
 from services.eztv_tracker_service import eztv_tracker_service
 from services.hairmova import HAIRMOVA_HOSTS, HairmovaError, is_hairmova_link, resolve_hairmova
+from services.psa import PSAError, is_psa_link, resolve_psa
 from services.subtitle_service import SubtitleService
 from services.mkv_service import MKVService
 from services.monitor_service import monitor_service
@@ -47,6 +48,8 @@ from bot.keyboards import (
 router = Router()
 if "_HAIRMOVA_CHATS" not in globals():
     _HAIRMOVA_CHATS: set[int] = set()
+if "_PSA_JOBS" not in globals():
+    _PSA_JOBS: dict[int, tuple[str, asyncio.Task]] = {}
 if "SERIES_REVIEWS" not in globals():
     SERIES_REVIEWS: dict[str, dict] = {}
 
@@ -61,6 +64,8 @@ if "_ACTIVE_FULLHD_BATCH_MONITORS" not in globals():
 
 class DownloadStates(StatesGroup):
     waiting_direct_link = State()
+    waiting_private_torrent = State()
+    browsing_private_feed = State()
     waiting_remote_name = State()
     browsing_download_folder = State()
     waiting_new_dl_subfolder_name = State()
@@ -517,6 +522,7 @@ async def _smart_download_pipeline_job(
     anime_show: dict | None = None,
     telegram_file_id: str | None = None,
     defer_series_review: bool = False,
+    private_torrent: bool = False,
 ) -> list[Path]:
     """دانلود ایزوله، اکسترکت و اجرای پس‌پردازش فقط روی خروجی همین تسک."""
     dest_dir = Path(dest_dir).resolve()
@@ -537,6 +543,7 @@ async def _smart_download_pipeline_job(
                 target_link,
                 staging_dir,
                 progress_callback=progress_callback,
+                private_torrent=private_torrent,
             )
 
         staged_files = [
@@ -678,7 +685,9 @@ async def _smart_download_pipeline_job(
                 DailyActivityService.record_media_file(
                     "quality_added" if is_quality_folder else "download_completed",
                     target_video,
-                    source="Nyaa" if anime_show else "EZTV" if automated_background else "Manual",
+                    source="IPTorrents" if is_ipt_download(target_link) else (
+                        "Nyaa" if anime_show else "EZTV" if automated_background else "Manual"
+                    ),
                     quality_folder=quality_folder,
                 )
             except Exception:
@@ -2166,7 +2175,10 @@ async def _apply_series_review(call, token, review):
     )
 
 
-async def _enqueue_batch_downloads(bot: Bot, chat_id: int, targets: list[str], dest_dir: Path, telegram_file_id: str | None = None) -> list[str]:
+async def _enqueue_batch_downloads(
+    bot: Bot, chat_id: int, targets: list[str], dest_dir: Path, telegram_file_id: str | None = None,
+    *, private_torrent: bool = False, release_title: str = "",
+) -> list[str]:
     tasks = []
     total = len(targets)
     grouped = total > 1 and _resolve_series_or_movie_context(dest_dir)[0]
@@ -2182,8 +2194,9 @@ async def _enqueue_batch_downloads(bot: Bot, chat_id: int, targets: list[str], d
             t_link,
             dest_dir,
             telegram_file_id=telegram_file_id,
+            private_torrent=private_torrent,
             batch_id=batch_id, defer_series_review=grouped,
-            download_name=t_link if telegram_file_id else "",
+            download_name=t_link if telegram_file_id else release_title,
         )
         task.manual_eztv_key = eztv_tracker_service.manual_release_key(download_display_name(task), dest_dir)
         tasks.append(task)
@@ -2199,15 +2212,87 @@ async def _enqueue_batch_downloads(bot: Bot, chat_id: int, targets: list[str], d
 async def cb_direct_dl(call: CallbackQuery, state: FSMContext):
     await state.clear()
     await state.set_state(DownloadStates.waiting_direct_link)
+    kb = InlineKeyboardBuilder()
+    kb.row(InlineKeyboardButton(text="🔐 فهرست فیلم و سریال IPTorrents", callback_data="ipt:feed"))
+    kb.row(InlineKeyboardButton(text="🔐 ارسال لینک یا فایل تورنت خصوصی", callback_data="ipt:manual"))
+    kb.row(InlineKeyboardButton(text="بازگشت", callback_data="menu:home"))
     await call.message.edit_text(
         "📥 **دانلود هوشمند فیلم یا سریال (تکی و گروهی Batch)**\n\n"
         "🔗 لطفاً **یک یا چند لینک (مستقیم، Magnet، Mega.nz، Google Drive، FileQ)** را ارسال کنید:\n"
         "• برای تغییر نام روی سرور مقصد، لینک کامل یک فایل از همان سرور را بفرستید.\n"
         "• برای **دانلود گروهی (Batch)**، هر لینک را در یک خط بفرستید. در پوشهٔ فصل سریال، نام‌گذاری، آپلود و سافت‌ساب را پس از دانلود برای کل دسته انتخاب می‌کنید.\n"
         "• برای FileQ، اگر سایت تأیید خواست، آن را در مرورگر دستگاهی که ربات روی آن اجرا می‌شود انجام دهید.\n"
-        "• آرشیوها خودکار استخراج می‌شوند. نام‌های پیشنهادی بر اساس قسمت‌های قبلی سرور یا الگوی استاندارد ساخته می‌شوند.",
-        parse_mode="Markdown"
+        "• برای دریافت لینک Exeygo، لینک دکمهٔ دانلود PSA با مسیر /goto/ را به‌تنهایی بفرستید.\n"
+        "• آرشیوها خودکار استخراج می‌شوند. نام‌های پیشنهادی بر اساس قسمت‌های قبلی سرور یا الگوی استاندارد ساخته می‌شوند.\n"
+        "• برای سید مداوم، یکی از گزینه‌های تورنت خصوصی را انتخاب کنید.",
+        parse_mode="Markdown", reply_markup=kb.as_markup(),
     )
+
+
+@router.callback_query(F.data == "ipt:manual")
+async def cb_private_input(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await state.set_state(DownloadStates.waiting_private_torrent)
+    await call.message.edit_text(
+        "فایل .torrent، مگنت یا لینک مستقیم دانلود تورنت خصوصی را ارسال کنید. "
+        "برای چند لینک، هر کدام را در یک خط بفرستید.\n"
+        "اصل فایل برای سید در qBittorrent می‌ماند و کپی آن در مقصد پردازش می‌شود."
+    )
+    await call.answer()
+
+
+async def _private_feed_page(message: Message, items: list[dict], page: int):
+    size = 8
+    pages = max(1, math.ceil(len(items) / size))
+    page = max(0, min(page, pages - 1))
+    start = page * size
+    kb = InlineKeyboardBuilder()
+    lines = [f"🔐 فیلم و سریال IPTorrents | صفحه {page + 1} از {pages}"]
+    for index, item in enumerate(items[start:start + size], start):
+        title = item["title"]
+        lines.append(f"{index + 1}. {title[:250]}")
+        kb.row(InlineKeyboardButton(text=f"{index + 1}. {title[:55]}", callback_data=f"ipt:pick:{index}"))
+    nav = []
+    if page:
+        nav.append(InlineKeyboardButton(text="قبلی", callback_data=f"ipt:page:{page - 1}"))
+    if page + 1 < pages:
+        nav.append(InlineKeyboardButton(text="بعدی", callback_data=f"ipt:page:{page + 1}"))
+    if nav:
+        kb.row(*nav)
+    kb.row(InlineKeyboardButton(text="بازگشت", callback_data="menu:direct_dl"))
+    lines.append("برای انتخاب مقصد روی عنوان بزنید." if items else "مورد قابل دانلودی پیدا نشد.")
+    await message.edit_text("\n\n".join(lines), reply_markup=kb.as_markup(), parse_mode=None, disable_web_page_preview=True)
+
+
+@router.callback_query(F.data == "ipt:feed")
+async def cb_private_feed(call: CallbackQuery, state: FSMContext):
+    await call.answer("در حال خواندن RSS خصوصی…")
+    try:
+        releases = await eztv_tracker_service.fetch_iptorrents()
+    except RuntimeError as exc:
+        return await call.message.answer(str(exc))
+    items = [{"title": item["title"], "link": item["link"]} for item in releases]
+    await state.clear()
+    await state.set_state(DownloadStates.browsing_private_feed)
+    await state.update_data(ipt_items=items, ipt_message_id=call.message.message_id)
+    await _private_feed_page(call.message, items, 0)
+
+
+@router.callback_query(DownloadStates.browsing_private_feed, F.data.regexp(r"^ipt:(page|pick):\d+$"))
+async def cb_private_selection(call: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    items = data.get("ipt_items", [])
+    _, action, number = call.data.split(":")
+    index = int(number)
+    if call.message.message_id != data.get("ipt_message_id") or index >= len(items):
+        return await call.answer("فهرست منقضی شده است.", show_alert=True)
+    await call.answer()
+    if action == "page":
+        return await _private_feed_page(call.message, items, index)
+    item = items[index]
+    await state.clear()
+    await state.update_data(pending_direct_targets=[item["link"]], private_torrent=True, release_title=item["title"])
+    await _render_download_folder_browser(call, state, Path(cfg.get("paths", "workspace_dir")))
 
 
 async def _save_torrent(message: Message) -> Path:
@@ -2223,6 +2308,7 @@ async def _save_torrent(message: Message) -> Path:
     return path
 
 
+@router.message(DownloadStates.waiting_private_torrent)
 @router.message(DownloadStates.waiting_direct_link)
 async def handle_direct_link_input(message: Message, state: FSMContext):
     if message.document and message.document.file_name and message.document.file_name.lower().endswith(".torrent"):
@@ -2235,11 +2321,19 @@ async def handle_direct_link_input(message: Message, state: FSMContext):
     else:
         return await message.answer("⚠️ لطفاً لینک یا فایل `.torrent` ارسال کنید:")
 
+    private = await state.get_state() == DownloadStates.waiting_private_torrent.state
     await state.clear()
+    if private:
+        await state.update_data(pending_direct_targets=targets, private_torrent=True)
+        return await _render_download_folder_browser(message, state, Path(cfg.get("paths", "workspace_dir")))
     await _route_link_input(message, state, targets)
 
 
 async def _route_link_input(message: Message, state: FSMContext, targets: list[str]):
+    if any(is_psa_link(url) for url in targets):
+        if len(targets) != 1:
+            return await message.answer("لینک‌های دانلود PSA را جداگانه و هر کدام در یک پیام بفرستید.")
+        return await _handle_psa(message, targets[0])
     if len(targets) == 1 and is_hairmova_link(targets[0]):
         return await _handle_hairmova(message, targets[0])
     target = CuteFTPService.resolve_public_file(targets[0]) if len(targets) == 1 else None
@@ -2258,6 +2352,50 @@ async def _route_link_input(message: Message, state: FSMContext, targets: list[s
         f"نام جدید را بدون مسیر بفرستید. پسوند <code>{html.escape(Path(name).suffix)}</code> حفظ می‌شود.",
         parse_mode="HTML", reply_markup=kb.as_markup(),
     )
+
+
+@router.callback_query(F.data.startswith("psa:cancel:"))
+async def cb_cancel_psa(call: CallbackQuery):
+    job = _PSA_JOBS.get(call.message.chat.id)
+    if not job or job[0] != call.data.split(":")[-1] or job[1].done():
+        return await call.answer("این بررسی پایان یافته است.")
+    job[1].cancel()
+    await call.answer("توقف بررسی PSA")
+
+
+async def _handle_psa(message: Message, url: str):
+    chat_id = message.chat.id
+    if chat_id in _PSA_JOBS:
+        return await message.answer("بررسی لینک قبلی PSA هنوز ادامه دارد. برای توقف، دکمهٔ لغو را بزنید.")
+    token = uuid.uuid4().hex[:12]
+    kb = InlineKeyboardBuilder()
+    kb.button(text="لغو بررسی PSA", callback_data=f"psa:cancel:{token}")
+
+    async def run():
+        status = await message.answer(
+            "در حال بررسی لینک PSA… تا رسیدن به Exeygo دوباره تلاش می‌کنم.",
+            reply_markup=kb.as_markup(),
+        )
+        try:
+            result = await resolve_psa(url, message.answer)
+        except asyncio.CancelledError:
+            await status.edit_text("بررسی لینک PSA لغو شد.")
+            raise
+        except PSAError as exc:
+            await status.edit_text(str(exc))
+        else:
+            await message.answer(result, disable_web_page_preview=True)
+            await status.edit_text("✅ لینک Exeygo ارسال شد.")
+
+    task = asyncio.create_task(run())
+    _PSA_JOBS[chat_id] = (token, task)
+    try:
+        await task
+    except asyncio.CancelledError:
+        if asyncio.current_task().cancelling():
+            raise
+    finally:
+        _PSA_JOBS.pop(chat_id, None)
 
 
 async def _handle_hairmova(message: Message, url: str):
@@ -2351,7 +2489,10 @@ async def cb_dlnav_select_here(call: CallbackQuery, state: FSMContext):
     if not targets and data.get("pending_direct_target"):
         targets = [data["pending_direct_target"]]
 
-    task_ids = await _enqueue_batch_downloads(call.bot, call.message.chat.id, targets, chosen_dir, data.get("telegram_video_id"))
+    task_ids = await _enqueue_batch_downloads(
+        call.bot, call.message.chat.id, targets, chosen_dir, data.get("telegram_video_id"),
+        private_torrent=data.get("private_torrent", False), release_title=data.get("release_title", ""),
+    )
     await state.clear()
 
     ids_str = _download_receipt(task_ids)

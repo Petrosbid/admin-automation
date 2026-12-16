@@ -44,6 +44,7 @@ RELOADABLE_MODULES_ORDER = [
     "services.uindex_service",
     "services.downloader_service",
     "services.hairmova",
+    "services.psa",
     "services.automation_service",
     "services.subtitle_review",
     "services.monitor_subtitles",
