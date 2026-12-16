@@ -349,6 +349,74 @@ class MKVService:
         return ext_cfg
 
     @staticmethod
+    def _is_persian_subtitle(track: dict) -> bool:
+        if track["type"] != "subtitles":
+            return False
+        props = track.get("properties") or {}
+        for key in ("language", "language_ietf", "track_name"):
+            label = str(props.get(key) or "").casefold().replace("ي", "ی")
+            if re.search(r"(?<![a-z0-9])(?:fa|fas|per|pes|persian|farsi|فارسی|پارسی)(?![a-z0-9])", label):
+                return True
+        return False
+
+    @classmethod
+    async def clean_raw_episode(cls, video: Path, progress_callback=None) -> None:
+        """Remux in staging only when a Persian subtitle is present."""
+        ext = video.suffix.casefold()
+        matroska = ext in {".mkv", ".webm"}
+        # Track IDs must come from the same tool that performs the remux.
+        inspect = cls._inspect_tracks_with_mkvmerge if matroska else cls._inspect_tracks_with_ffprobe
+        tracks = (await inspect(video))["tracks"]
+        kept = [track for track in tracks if not cls._is_persian_subtitle(track)]
+        if len(kept) == len(tracks):
+            return
+        if progress_callback:
+            progress_callback(f"حذف زیرنویس فارسی و پاک‌سازی تگ‌های {video.name}...")
+
+        output = video.with_name(f".clean-{uuid.uuid4().hex}{ext}")
+        if matroska:
+            cmd = [cls._get_mkvmerge_bin(), "-o", str(output), "--title", "",
+                   "--disable-track-statistics-tags", "--no-global-tags", "--no-track-tags"]
+            subs = [str(t["id"]) for t in kept if t["type"] == "subtitles"]
+            cmd.extend(["--subtitle-tracks", ",".join(subs)] if subs else ["--no-subtitles"])
+            for track in kept:
+                cmd.extend(["--track-name", f"{track['id']}:"])
+            cmd.append(str(video))
+        else:
+            ffmpeg = cls._get_ffmpeg_bin()
+            if not ffmpeg:
+                raise RuntimeError("FFmpeg پیدا نشد.")
+            cmd = [ffmpeg, "-nostdin", "-v", "error", "-i", str(video)]
+            for index, track in enumerate(kept):
+                cmd.extend(["-map", f"0:{track['id']}"])
+                language = track["properties"].get("language")
+                if language:
+                    cmd.extend([f"-metadata:s:{index}", f"language={language}"])
+            cmd.extend(["-c", "copy", "-map_metadata", "-1", "-map_metadata:s", "-1", "-fflags", "+bitexact"])
+            if ext in cls.MP4_EXTENSIONS:
+                cmd.extend(["-empty_hdlr_name", "1", "-f", "mov" if ext == ".mov" else "mp4"])
+            cmd.append(str(output))
+
+        try:
+            async with managed_process(
+                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            ) as proc:
+                log, _ = await proc.communicate()
+            if proc.returncode != 0:
+                raise RuntimeError(log.decode("utf-8", errors="replace")[-2000:])
+            result = await inspect(output)
+            actual = result["tracks"]
+            props = result["container"]["properties"]
+            if (sorted(t["type"] for t in actual) != sorted(t["type"] for t in kept)
+                    or props.get("title") or props.get("tags", {}).get("title")
+                    or result.get("global_tags") or result.get("track_tags")
+                    or any(t["properties"].get("track_name") or cls._is_persian_subtitle(t) for t in actual)):
+                raise RuntimeError("ترک‌ها یا تگ‌های خروجی پاک‌سازی‌شده معتبر نیستند.")
+            output.replace(video)
+        finally:
+            output.unlink(missing_ok=True)
+
+    @staticmethod
     def _is_english_track(track_info: dict) -> bool:
         """تشخیص EN با تگ زبان؛ نام‌هایی مثل Default نباید به‌اشتباه رد شوند."""
         lang = str(track_info.get("language", "") or "").strip().casefold()

@@ -1964,15 +1964,19 @@ class AutomationService:
         return found
 
     @classmethod
-    def find_local_fa_subtitles(cls, plan: AutomationPlan) -> list[Path]:
-        all_subs = cls.collect_all_local_fa_subtitles_in_dir(plan.base_dir, plan.fa_sub_dest_dir)
+    def validated_local_fa_subtitles(cls, base_dir: Path, fa_dest_dir: Path) -> list[Path]:
+        all_subs = cls.collect_all_local_fa_subtitles_in_dir(base_dir, fa_dest_dir)
         validated_subs: list[Path] = []
         for subtitle_path in all_subs:
             try:
                 validated_subs.append(MKVService.validate_subtitle_file(subtitle_path, "زیرنویس فارسی"))
             except (OSError, ValueError) as exc:
                 logging.warning("Skipping invalid Persian subtitle candidate %s: %s", subtitle_path, exc)
-        all_subs = cls.prefer_styled_fa_subtitles(validated_subs)
+        return cls.prefer_styled_fa_subtitles(validated_subs)
+
+    @classmethod
+    def find_local_fa_subtitles(cls, plan: AutomationPlan) -> list[Path]:
+        all_subs = cls.validated_local_fa_subtitles(plan.base_dir, plan.fa_sub_dest_dir)
         if not plan.is_series or not plan.season_ep_tag:
             return all_subs
 

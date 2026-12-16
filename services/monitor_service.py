@@ -11,7 +11,7 @@ import time
 import webbrowser
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from urllib.parse import urljoin, urlparse, urlunparse, parse_qsl, urlencode
+from urllib.parse import urljoin, urlparse, urlunparse, parse_qsl, urlencode, unquote
 import aiohttp
 from bs4 import BeautifulSoup, FeatureNotFound
 import cloudscraper
@@ -20,6 +20,7 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from core.config_loader import cfg
+from core.proxy_manager import ProxyManager
 from services.monitor_subtitles import (
     SUBTITLE_SITES, SubtitleAccessRequired, download_subtitle_video,
     is_series_url, notification_episode, select_subtitle_videos,
@@ -55,6 +56,8 @@ class SiteMonitorService:
         self._running: bool = False
         self._pw = None
         self._browser_context = None
+        self._pahe_context = None
+        self._pahe_proxy = None
         self._active_profile_dir: Path | None = None
         self._pages: dict[str, object] = {}
         self._browser_lock = asyncio.Lock()
@@ -131,25 +134,19 @@ class SiteMonitorService:
         return max(1.0, min(configured, 15.0))
 
     async def _navigate_page_with_retry(self, page, url: str, site_key: str):
-        """Navigate with a generous timeout and retry once via reload on slow/failed loads."""
+        """Retry the requested URL, even if the tab still shows an old or failed page."""
         timeout_ms = self._page_navigation_timeout_ms()
         retry_delay = self._page_retry_delay_seconds()
         last_error = None
-        response = None
-
         for attempt in range(2):
             try:
-                if attempt == 0 or not page.url or page.url == "about:blank":
-                    response = await page.goto(
-                        url,
-                        wait_until="domcontentloaded",
-                        timeout=timeout_ms,
-                    )
-                else:
-                    response = await page.reload(
-                        wait_until="domcontentloaded",
-                        timeout=timeout_ms,
-                    )
+                response = await page.goto(
+                    url,
+                    wait_until="domcontentloaded",
+                    timeout=timeout_ms,
+                )
+                if page.url.startswith("chrome-error://"):
+                    raise RuntimeError("Chromium صفحهٔ خطای شبکه را نمایش داد.")
                 return response, None
             except Exception as exc:
                 last_error = exc
@@ -163,7 +160,7 @@ class SiteMonitorService:
                 if attempt == 0:
                     await asyncio.sleep(retry_delay)
 
-        return response, last_error
+        return None, last_error
 
     @classmethod
     def set_site_url(cls, site_key: str, new_url: str):
@@ -260,6 +257,53 @@ class SiteMonitorService:
             except Exception as e:
                 logging.error(f"Failed to send monitor error alert to {admin_id}: {e}")
 
+    @staticmethod
+    def _pahe_proxy_url() -> str:
+        url = ProxyManager.get_proxy_url()
+        if not url or urlparse(url).scheme not in {"http", "socks5"}:
+            raise RuntimeError("برای مانیتورینگ Pahe پروکسی HTTP یا SOCKS5 را در config.yaml فعال کنید.")
+        return url
+
+    async def _monitor_page(self, key: str):
+        if key == "pahe":
+            return await self._pahe_page()
+        page = self._pages.get(key)
+        if page is None or page.is_closed():
+            page = self._pages.pop("__control__", None)
+            if page is None or page.is_closed():
+                page = await self._browser_context.new_page()
+            self._pages[key] = page
+        return page
+
+    async def _pahe_page(self):
+        # Called under _browser_lock. Never reuse a tab from the direct browser.
+        url = self._pahe_proxy_url()
+        proxy = urlparse(url)
+        settings = {"server": f"{proxy.scheme}://{proxy.netloc.rsplit('@', 1)[-1]}"}
+        if proxy.username is not None:
+            if proxy.scheme == "socks5":
+                raise RuntimeError("Chromium برای Pahe به SOCKS5 بدون احراز هویت یا پروکسی HTTP نیاز دارد.")
+            settings.update(username=unquote(proxy.username), password=unquote(proxy.password or ""))
+
+        context = self._pahe_context
+        if context is None or not context.pages or self._pahe_proxy != url:
+            if context is not None and context.pages:
+                await context.close()
+            self._pages.pop("pahe", None)
+            context = await self._pw.chromium.launch_persistent_context(
+                user_data_dir=f"{self.profile_dir}_pahe",
+                proxy=settings, headless=False, no_viewport=True, ignore_https_errors=True,
+                args=["--disable-blink-features=AutomationControlled", "--start-maximized",
+                      "--disable-http-cache", "--no-first-run", "--no-default-browser-check"],
+            )
+            self._pahe_context = context
+            self._pahe_proxy = url
+        page = self._pages.get("pahe")
+        if page is None or page.is_closed():
+            page = context.pages[0] if context.pages else await context.new_page()
+            self._pages["pahe"] = page
+        return page
+
     async def ensure_real_browser_open(self) -> bool:
         """Start the Playwright-managed headed Chromium browser, never silently degrade."""
         try:
@@ -283,6 +327,8 @@ class SiteMonitorService:
             try:
                 if self._pw is not None:
                     await self._pw.stop()
+                self._pahe_context = None
+                self._pahe_proxy = None
                 self._pw = await async_playwright().start()
                 launch_kwargs = {
                     "user_data_dir": str(self.profile_dir),
@@ -364,16 +410,8 @@ class SiteMonitorService:
         failed: list[str] = []
         for key, info in active_sites.items():
             try:
-                page = self._pages.get(key)
-                if page is None or page.is_closed():
-                    # Reuse the initial control tab for the first site so the browser
-                    # does not remain showing an empty about:blank tab.
-                    control_page = self._pages.pop("__control__", None)
-                    if control_page is not None and not control_page.is_closed():
-                        page = control_page
-                    else:
-                        page = await self._browser_context.new_page()
-                    self._pages[key] = page
+                async with self._browser_lock:
+                    page = await self._monitor_page(key)
 
                 _, navigation_error = await self._navigate_page_with_retry(
                     page,
@@ -386,7 +424,7 @@ class SiteMonitorService:
                         page_html = await page.content()
                     except Exception:
                         page_html = ""
-                    if not page_html.strip() or page.url == "about:blank":
+                    if not page_html.strip() or not page.url.startswith(("https://", "http://")):
                         raise navigation_error
                     logging.warning(
                         "Playwright navigation for %s remained slow after retry; keeping the loaded tab open.",
@@ -580,6 +618,34 @@ class SiteMonitorService:
             "از پنل مانیتورینگ تب‌های CAPTCHA را باز کنید و دوباره بررسی کنید."
         )
 
+    async def _wait_for_pahe_listing(self, page, page_html: str, status: int | None) -> tuple[str, str | None]:
+        """Allow a temporary document to redirect, render posts or show a challenge."""
+        selector = "article.item-list h2.post-box-title a[href]"
+        if _make_soup(page_html).select_one(selector):
+            return page_html, None
+        try:
+            from playwright.async_api import TimeoutError as BrowserTimeout
+        except ImportError:
+            from patchright.async_api import TimeoutError as BrowserTimeout
+        try:
+            await page.locator(selector).first.wait_for(state="attached", timeout=12000)
+        except BrowserTimeout:
+            # Inspect the final document even when the expected markup never appeared.
+            pass
+        page_html = await page.content()
+        reason = self._captcha_detection_reason(page_html)
+        if reason:
+            return page_html, reason
+        soup = _make_soup(page_html)
+        if not soup.select_one(selector):
+            title = soup.title.get_text(" ", strip=True) if soup.title else ""
+            raise RuntimeError(
+                f"Chromium پستی در PAHE پیدا نکرد. پاسخ اولیه HTTP {status or 'نامشخص'}، "
+                f"دامنه نهایی {urlparse(page.url).hostname}، "
+                f"عنوان صفحه «{title.replace('`', '')[:100] or 'بدون عنوان'}»."
+            )
+        return page_html, None
+
     async def _get_site_html(self, site_key: str, bot: Bot | None = None) -> str:
         base_url = self.get_site_url(site_key)
         fresh_url = _add_cache_buster(base_url)
@@ -595,16 +661,23 @@ class SiteMonitorService:
                 )
 
             async with self._browser_lock:
-                page = self._pages.get(site_key)
-                if page is None or page.is_closed():
-                    page = await self._browser_context.new_page()
-                    self._pages[site_key] = page
+                page = await self._monitor_page(site_key)
 
                 response, navigation_error = await self._navigate_page_with_retry(
                     page,
                     fresh_url,
                     site_key,
                 )
+                if navigation_error:
+                    # Chromium network errors also have non-empty HTML. A failed
+                    # navigation can even leave the previous scan's document intact.
+                    detail = str(navigation_error).partition("\n")[0] or type(navigation_error).__name__
+                    network_error = re.search(r"net::ERR_[A-Z0-9_]+", detail)
+                    if network_error:
+                        detail = network_error.group()
+                    raise RuntimeError(
+                        f"Chromium پس از دو تلاش نتوانست {site_key} را باز کند. {detail}"
+                    ) from navigation_error
                 try:
                     settle_seconds = float(cfg.get("monitor", "page_settle_seconds", 3) or 3)
                 except (TypeError, ValueError):
@@ -617,9 +690,9 @@ class SiteMonitorService:
                         f"Playwright نتوانست HTML صفحه {site_key} را بخواند: {exc}"
                     ) from exc
 
-                if not page_html.strip() or page.url == "about:blank":
+                if not page_html.strip() or not page.url.startswith(("https://", "http://")):
                     raise RuntimeError(
-                        f"Chromium نتوانست صفحه {site_key} را بارگذاری کند: {navigation_error or 'صفحه خالی است'}"
+                        f"Chromium صفحهٔ معتبری برای {site_key} دریافت نکرد."
                     )
 
                 status = response.status if response is not None else None
@@ -631,6 +704,8 @@ class SiteMonitorService:
                     )
 
                 captcha_reason = self._captcha_detection_reason(page_html)
+                if site_key == "pahe" and not captcha_reason and (status is None or status < 400):
+                    page_html, captcha_reason = await self._wait_for_pahe_listing(page, page_html, status)
                 if captcha_reason:
                     logging.warning(
                         "Real CAPTCHA challenge detected for %s: %s (HTTP status=%s, URL=%s)",
@@ -674,6 +749,9 @@ class SiteMonitorService:
                 "Expires": "0",
             })
             scraper.trust_env = False
+            if site_key == "pahe":
+                proxy = self._pahe_proxy_url().replace("socks5://", "socks5h://", 1)
+                scraper.proxies.update({"http": proxy, "https": proxy})
             resp = scraper.get(fresh_url, timeout=25)
             resp.raise_for_status()
             return resp.text

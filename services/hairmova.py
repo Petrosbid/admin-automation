@@ -1,13 +1,14 @@
 import asyncio
 import re
 from collections.abc import Awaitable, Callable
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from playwright.async_api import Error as BrowserError, Locator, Page, async_playwright
 from playwright.async_api import TimeoutError as BrowserTimeout
 
 
 HOST = "business.hairmova.com"
+HAIRMOVA_HOSTS = frozenset({"hairmova.com", "www.hairmova.com", HOST, "premium.hairmova.com"})
 STAGES = 4
 Notify = Callable[[str], Awaitable[object]]
 
@@ -29,7 +30,7 @@ def _web_host(url: str) -> str:
 
 
 def is_hairmova_link(url: str) -> bool:
-    return (_web_host(url) == HOST and url.startswith("https://")
+    return (_web_host(url) in HAIRMOVA_HOSTS and url.startswith("https://")
             and bool(parse_qs(urlsplit(url).query).get("sgt")))
 
 
@@ -64,7 +65,7 @@ async def _visit_offer(page: Page, notify: Notify) -> None:
             if page.is_closed():
                 raise HairmovaError("پنجرهٔ Hairmova پیش از پایان بازدید بسته شد.")
             tabs = [tab for tab in page.context.pages if tab not in previous_tabs and _web_host(tab.url)]
-            if tabs or (page.url != original and _web_host(page.url) != HOST):
+            if tabs or (page.url != original and _web_host(page.url) not in HAIRMOVA_HOSTS):
                 break
             if not await gate.is_visible():
                 return
@@ -120,21 +121,16 @@ async def _run_stage(page: Page, step: int, notify: Notify) -> str | None:
         gate = bottom.locator("#safegate-securitygate")
         ready = "#safegate-go:visible"
         if step == STAGES:
-            ready += ", #safegate-final:visible"
+            ready += ", #safegate-final:visible, #safegate-code:visible, #final-code:visible, #access-code:visible"
         await _wait_in_view(bottom, bottom.locator(ready + ", #safegate-securitygate:visible").first)
         if not await go.is_visible() and await gate.is_visible():
             phase = "بازدید تبلیغ"
             await _visit_offer(page, notify)
             phase = "ادامه پس از بازدید تبلیغ"
         await _wait_in_view(bottom, bottom.locator(ready).first)
-        if step == STAGES and not await go.is_visible():
-            final = bottom.locator("#safegate-final")
-            value = (await final.inner_text()).strip()
-            match = _CODE.search(value)
-            if match:
-                return match[1]
-            if re.fullmatch(r"[A-Za-z0-9_-]{3,64}", value):
-                return value
+        if step == STAGES:
+            phase = "دریافت کد یا لینک نهایی"
+            return await _finish_stage(page)
         original = page.url
         phase = "باز کردن صفحهٔ بعد"
         await go.click(timeout=90000)
@@ -147,92 +143,158 @@ async def _run_stage(page: Page, step: int, notify: Notify) -> str | None:
 _CODE = re.compile(r"(?:your\s+(?:access\s+|download\s+|verification\s+)?code|"
                    r"(?:access|download|verification)\s+code|(?:^|\n)\s*code|کد(?:\s+شما)?)"
                    r"(?:\s+is\s*[:：]?\s*|\s*[:：=]\s*|\s*\n\s*)"
-                   r"([A-Za-z0-9][A-Za-z0-9_-]{2,63})[ \t]*[.!]?[ \t]*(?=\n|$)", re.I)
+                   r"([A-Za-z0-9][A-Za-z0-9_-]{1,63})[ \t]*[.!]?[ \t]*(?=\n|$)", re.I)
 
 
-async def _read_destination(page: Page, notify: Notify) -> str:
-    if _web_host(page.url) in {"google.com", "www.google.com"} and urlsplit(page.url).path == "/url":
-        query = parse_qs(urlsplit(page.url).query)
-        target = (query.get("q") or query.get("url") or [""])[0]
-        if not _web_host(target):
-            raise HairmovaError("صفحهٔ انتقال Google مقصد معتبری نشان نداد.")
-        # Follow only the displayed destination that matches Google's redirect notice.
-        links = page.locator("a[href]:visible")
-        for link in await links.all():
-            if await link.evaluate("a => a.href") == target:
-                try:
-                    await link.click()
-                    await page.wait_for_url(lambda url: _web_host(url) not in {"google.com", "www.google.com"},
-                                            wait_until="domcontentloaded")
-                except BrowserError as exc:
-                    raise HairmovaError(f"چهار مرحله طی شد، اما صفحهٔ مقصد باز نشد. لینک مقصد:\n{target}") from exc
-                break
+def _result_url(url: str) -> str | None:
+    host = _web_host(url)
+    if host in {"google.com", "www.google.com"} and urlsplit(url).path == "/url":
+        query = parse_qs(urlsplit(url).query)
+        url = (query.get("q") or query.get("url") or [""])[0]
+        host = _web_host(url)
+    return url if host in {"get-to.link", "www.get-to.link"} else None
+
+
+async def _visible_result(page: Page, *, landing: bool) -> str | None:
+    selector = "#safegate-final:visible, #safegate-go:visible, #safegate-code:visible, #final-code:visible, #access-code:visible"
+    if landing:
+        selector += ", main:visible, body:visible"
+    fields = page.locator("#safegate-final input:visible, input#safegate-code:visible, input#final-code:visible, "
+                          "input#access-code:visible, #safegate-final code:visible, #safegate-final output:visible")
+    for value in await fields.evaluate_all("els => els.map(e => (e.value || e.innerText || '').trim())"):
+        result = _result_url(value)
+        if result:
+            return result
+        if re.fullmatch(r"[A-Za-z0-9_-]{2,64}", value):
+            return value
+
+    regions = await page.locator(selector).evaluate_all("""els => els.map(el => ({
+        text: el.innerText.trim(),
+        links: [el.href, ...Array.from(el.querySelectorAll('a[href]'))
+            .filter(a => a.checkVisibility()).map(a => a.href)].filter(Boolean)
+    }))""")
+    for region in regions:
+        value = region["text"]
+        for candidate in [*region["links"], *re.findall(r'https?://[^\s<>"\']+', value)]:
+            result = _result_url(candidate)
+            if result:
+                return result
+        match = _CODE.search(value)
+        if match:
+            return match[1]
+        if re.fullmatch(r"[A-Za-z0-9_-]{2,64}", value) and value.lower() not in {
+            "continue", "next", "copy", "code", "loading", "wait", "proceed", "submit"
+        }:
+            return value
+    return None
+
+
+async def _finish_stage(page: Page) -> str:
+    # Usually the final widget already contains the result. A Continue button can
+    # also reveal it in place or lead through a Hairmova redirect.
+    original = page.url
+    result = await _visible_result(page, landing=False)
+    if result:
+        return result
+
+    context = page.context
+    previous_pages = set(context.pages)
+    destination = None
+
+    def capture_navigation(request):
+        nonlocal destination
+        if not request.is_navigation_request() or destination:
+            return
+        try:
+            frame = request.frame
+            if frame.parent_frame or (frame.page != page and frame.page in previous_pages):
+                return
+        except BrowserError:
+            # A new popup's initial navigation can precede its main frame.
+            pass
+        value = _result_url(request.url)
+        if value:
+            destination = value
+
+    async def stop_at_link(route):
+        if route.request.is_navigation_request() and _result_url(route.request.url):
+            capture_navigation(route.request)
+            await route.fulfill(status=204)
         else:
-            raise HairmovaError("لینک مقصد در صفحهٔ انتقال Google پیدا نشد.")
+            await route.fallback()
 
-    destination = page.url
-    if not _web_host(destination) or _web_host(destination) == HOST:
-        raise HairmovaError("چهار مرحله طی شد، اما صفحهٔ مقصد تشخیص داده نشد.")
-
-    await notify("چهار مرحله طی شد. در حال خواندن نتیجه از صفحهٔ مقصد…")
-    challenge = False
-    loop = asyncio.get_running_loop()
-    content_since = None
+    links = re.compile(r"^https?://(?:www\.)?(?:get-to\.link(?:/|$)|google\.com/url\?)", re.I)
+    context.on("request", capture_navigation)
+    await context.route(links, stop_at_link)
+    clicked = False
     try:
-        async with asyncio.timeout(150):
+        async with asyncio.timeout(45):
             while True:
-                if await _challenge_visible(page):
-                    if not challenge:
-                        await notify("مقصد تأیید امنیتی می‌خواهد. آن را در مرورگر ربات انجام دهید تا کد خوانده شود.")
-                        challenge = True
-                    content_since = None
-                    await asyncio.sleep(1)
-                    continue
-                if not _web_host(page.url):
-                    raise HairmovaError(f"اتصال به صفحهٔ مقصد قطع شد. لینک به‌دست‌آمده از مرحلهٔ چهارم:\n{destination}")
-                text = await page.locator("body").inner_text()
-                match = _CODE.search(text)
-                if match:
-                    return match[1]
-                code = page.locator("input[readonly][id*=code i]:visible, #final-code:visible, #access-code:visible")
-                if await code.count() == 1:
-                    value = await code.evaluate("e => (e.value || e.innerText || '').trim()")
-                    if re.fullmatch(r"[A-Za-z0-9_-]{3,64}", value):
-                        return value
-                result_link = page.locator("a#final-link[href]:visible, a#destination-link[href]:visible")
-                if await result_link.count() == 1:
-                    href = await result_link.evaluate("a => a.href")
-                    if _web_host(href) and href != page.url:
-                        return href
-                if text.strip():
-                    if content_since is None:
-                        content_since = loop.time()
-                    elif loop.time() - content_since >= 45:
-                        return page.url
-                await asyncio.sleep(0.5)
-    except TimeoutError:
-        raise HairmovaError(f"چهار مرحله طی شد. کدی از مقصد دریافت نشد. لینک صفحهٔ مقصد:\n{destination}") from None
+                if destination:
+                    return destination
+                for tab in [page, *(p for p in context.pages if p not in previous_pages)]:
+                    if tab.is_closed():
+                        continue
+                    result = _result_url(tab.url)
+                    if result:
+                        return result
+                    if _web_host(tab.url) not in HAIRMOVA_HOSTS:
+                        continue
+                    try:
+                        landing = tab.url != original or tab != page or (
+                            clicked and not await tab.locator("#safegate-bottom-ui").count()
+                        )
+                        result = await _visible_result(tab, landing=landing)
+                    except BrowserError as exc:
+                        if tab.is_closed() or "Execution context was destroyed" in str(exc):
+                            continue
+                        raise
+                    if result:
+                        return result
+                go = page.locator("#safegate-go:visible")
+                if not clicked and not page.is_closed() and await go.is_visible():
+                    clicked = True
+                    await go.click(no_wait_after=True)
+                await asyncio.sleep(0.25)
+    finally:
+        context.remove_listener("request", capture_navigation)
+        await context.unroute(links, stop_at_link)
 
 
 async def resolve_hairmova(url: str, notify: Notify) -> str:
+    from core.proxy_manager import ProxyManager
+
     if not is_hairmova_link(url):
         raise HairmovaError("لینک ورودی Hairmova باید پارامتر sgt داشته باشد.")
+    proxy_url = ProxyManager.get_proxy_url()
+    if not proxy_url:
+        raise HairmovaError("برای دریافت نتیجهٔ Hairmova، پروکسی V2Ray را در تنظیمات برنامه فعال کنید.")
+    proxy = urlsplit(proxy_url)
+    if proxy.scheme not in {"http", "socks5"} or not proxy.hostname or not proxy.port:
+        raise HairmovaError("آدرس ورودی HTTP یا SOCKS5 کلاینت V2Ray را در تنظیمات پروکسی وارد کنید.")
+    settings = {"server": f"{proxy.scheme}://{proxy.netloc.rsplit('@', 1)[-1]}"}
+    if proxy.username is not None:
+        if proxy.scheme == "socks5":
+            raise HairmovaError("برای پروکسی رمزدار در Chromium، ورودی HTTP کلاینت V2Ray را انتخاب کنید.")
+        settings.update(username=unquote(proxy.username), password=unquote(proxy.password or ""))
     try:
         async with async_playwright() as pw:
-            async with await pw.chromium.launch(headless=False) as browser:
+            async with await pw.chromium.launch(headless=False, proxy=settings) as browser:
                 page = await browser.new_page(accept_downloads=False)
                 page.set_default_timeout(30000)
                 await page.goto(url, wait_until="domcontentloaded")
                 for step in range(1, STAGES + 1):
-                    if _web_host(page.url) != HOST:
+                    if _web_host(page.url) not in HAIRMOVA_HOSTS:
                         raise HairmovaError(f"پیش از مرحلهٔ {step} سایت مسیر دیگری باز کرد.")
                     result = await _run_stage(page, step, notify)
                     if result:
                         return result
-                return await _read_destination(page, notify)
+                raise HairmovaError("کد یا لینک نهایی Hairmova پیدا نشد.")
     except BrowserTimeout as exc:
         raise HairmovaError("زمان بارگذاری لینک یا صفحهٔ مقصد تمام شد.") from exc
     except BrowserError as exc:
+        if any(code in str(exc) for code in ("ERR_PROXY_", "ERR_TUNNEL_", "ERR_SOCKS_", "ERR_INVALID_AUTH_CREDENTIALS")):
+            raise HairmovaError("اتصال Hairmova از طریق پروکسی برقرار نشد. وضعیت V2Ray، پورت و اطلاعات ورود را بررسی کنید.") from exc
         if "Executable doesn't exist" in str(exc):
             raise HairmovaError("Chromium نصب نیست. در محیط پایتون ربات اجرا کنید: python -m playwright install chromium") from exc
         raise HairmovaError("مرورگر نتوانست مسیر Hairmova را کامل کند. اتصال شبکه و باز بودن پنجره را بررسی کنید.") from exc

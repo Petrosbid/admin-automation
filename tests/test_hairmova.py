@@ -4,7 +4,7 @@ from urllib.parse import urlsplit
 
 from playwright.async_api import async_playwright
 
-from services.hairmova import HOST, _read_destination, _run_stage, _visit_offer, is_hairmova_link
+from services.hairmova import HOST, _run_stage, _visit_offer, is_hairmova_link
 
 
 class HairmovaBrowser(unittest.IsolatedAsyncioTestCase):
@@ -14,7 +14,7 @@ class HairmovaBrowser(unittest.IsolatedAsyncioTestCase):
         self.page = await browser.new_page()
         self.notify = AsyncMock()
 
-    async def test_real_countdowns_and_delayed_final_code(self):
+    async def test_four_countdowns_end_at_wrapped_link(self):
         visits = []
 
         async def route(request):
@@ -22,7 +22,7 @@ class HairmovaBrowser(unittest.IsolatedAsyncioTestCase):
             visits.append(url.path)
             if url.hostname == HOST:
                 step = int(url.path[1:])
-                next_url = f"/{step + 1}" if step < 4 else "https://www.google.com/url?q=https://destination.test/result"
+                next_url = f"/{step + 1}" if step < 4 else "https://www.google.com/url?q=https%3A%2F%2Fget-to.link%2Fr%3Fx%3Da%252Fb%26b%3Dc"
                 body = f"""
                   <div style="height:120vh"></div>
                   <div id="safegate-top-ui" style="min-height:80px">
@@ -42,11 +42,8 @@ class HairmovaBrowser(unittest.IsolatedAsyncioTestCase):
                     observe('safegate-top-ui','safegate-proceed-btn',()=>true);
                     observe('safegate-bottom-ui','safegate-go',()=>started);
                   </script>"""
-            elif url.hostname == "www.google.com":
-                body = '<a href="https://destination.test/result">https://destination.test/result</a>'
             else:
-                body = ('Preparing…<script>setTimeout(()=>{document.body.innerText='
-                        '"Your code is: aD2fQ"},600)</script>')
+                body = "<title>Just a moment...</title>"
             await request.fulfill(content_type="text/html", body=body)
 
         await self.page.context.route("**/*", route)
@@ -54,10 +51,10 @@ class HairmovaBrowser(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(is_hairmova_link(url))
         self.assertFalse(is_hairmova_link(url.replace(HOST, HOST + ".test")))
         await self.page.goto(url)
-        for step in range(1, 5):
+        for step in range(1, 4):
             self.assertIsNone(await _run_stage(self.page, step, self.notify))
-        self.assertEqual(await _read_destination(self.page, self.notify), "aD2fQ")
-        self.assertEqual(visits, ["/1", "/2", "/3", "/4", "/url", "/result"])
+        self.assertEqual(await _run_stage(self.page, 4, self.notify), "https://get-to.link/r?x=a%2Fb&b=c")
+        self.assertEqual(visits, ["/1", "/2", "/3", "/4"])
 
     async def test_offer_duration_and_return(self):
         for target in ("_blank", "_self"):
@@ -74,10 +71,51 @@ class HairmovaBrowser(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(self.page.context.pages), 1)
                 await self.page.context.unroute("**/*", route)
 
-    async def test_challenge_id_is_never_delivered_as_code(self):
-        body = """<title>Just a moment...</title><p>Your code is: fake123</p>
-        <script>setTimeout(()=>{document.title='Complete';document.body.innerText='Code: Real42'},800)</script>"""
-        await self.page.route("**/*", lambda route: route.fulfill(content_type="text/html", body=body))
-        await self.page.goto("https://destination.test/result")
-        self.assertEqual(await _read_destination(self.page, self.notify), "Real42")
-        self.assertEqual(self.notify.await_count, 2)
+    async def test_final_widget_outputs(self):
+        url = "https://premium.hairmova.com/stage4"
+        visits = []
+        samples = (
+            ('<a id="safegate-go" href="https://get-to.link/r?id=1&amp;x=2">Continue</a>',
+             "https://get-to.link/r?id=1&x=2"),
+            ('<div id="safegate-final">aBc</div>', "aBc"),
+            ('<div id="safegate-final"><input readonly value="aB"><button>Copy</button></div>', "aB"),
+            ('''<button id="safegate-go" onclick="this.hidden=true;setTimeout(() =>
+                 document.getElementById('safegate-final').textContent='Code: aD2fQ',300)">Continue</button>
+                 <div id="safegate-final"></div>''', "aD2fQ"),
+            ('''<button id="safegate-go" onclick="window.open('https://get-to.link/popup')">Continue</button>''',
+             "https://get-to.link/popup"),
+            ('''<button id="safegate-go" onclick="document.body.innerText='ZqWT'">Continue</button>''', "ZqWT"),
+        )
+        for widget, expected in samples:
+            with self.subTest(expected=expected):
+                body = ('<div id="safegate-top-ui"><button id="safegate-proceed-btn" '
+                        'onclick="document.querySelector(\'section\').hidden=false">Continue</button></div>'
+                        f'<section id="safegate-bottom-ui" hidden>{widget}</section>')
+
+                async def route(req):
+                    visits.append(req.request.url)
+                    await req.fulfill(content_type="text/html", body=body)
+
+                await self.page.context.route("**/*", route)
+                await self.page.goto(url)
+                self.assertEqual(await _run_stage(self.page, 4, self.notify), expected)
+                await self.page.context.unroute("**/*", route)
+        self.assertEqual(visits, [url] * len(samples))
+
+    async def test_hairmova_handoff_to_google_redirect(self):
+        start = f"https://{HOST}/stage4"
+        visits = []
+
+        async def route(req):
+            visits.append(req.request.url)
+            if req.request.url == start:
+                body = ('<div id="safegate-top-ui"><button id="safegate-proceed-btn">Continue</button></div>'
+                        '<div id="safegate-bottom-ui"><a id="safegate-go" href="/finish">Continue</a></div>')
+            else:
+                body = """<script>location.replace("https://www.google.com/url?q=https%3A%2F%2Fget-to.link%2Fr")</script>"""
+            await req.fulfill(content_type="text/html", body=body)
+
+        await self.page.context.route("**/*", route)
+        await self.page.goto(start)
+        self.assertEqual(await _run_stage(self.page, 4, self.notify), "https://get-to.link/r")
+        self.assertEqual(visits, [start, f"https://{HOST}/finish"])

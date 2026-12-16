@@ -4,6 +4,8 @@ import errno
 from contextlib import chdir
 import importlib
 import os
+import shutil
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -13,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import yaml
 from aiogram import Bot, Dispatcher
 from aiogram.types import Update
+from playwright.async_api import TimeoutError as BrowserTimeout
 
 
 def setUpModule():
@@ -65,6 +68,88 @@ class FileOperations(unittest.TestCase):
         from core.file_names import safe_basename as clean
         self.assertEqual(clean(r"nested\subtitle.srt"), "subtitle.srt")
         self.assertEqual(clean("..", "fallback.srt"), "fallback.srt")
+
+
+class PaheMonitorChecks(unittest.IsolatedAsyncioTestCase):
+    listing = ('<article class="item-list"><h2 class="post-box-title">'
+               '<a href="/example/">Example</a></h2></article>')
+
+    def setUp(self):
+        self.monitor = app.monitor_mod.SiteMonitorService()
+        self.enterContext(patch.object(self.monitor, "ensure_real_browser_open", return_value=True))
+        self.enterContext(patch.object(app.monitor_mod.asyncio, "sleep", AsyncMock()))
+        self.monitor._browser_context = MagicMock()
+        self.proxy = self.enterContext(patch.object(
+            app.monitor_mod.ProxyManager, "get_proxy_url", return_value="socks5://127.0.0.1:10808"
+        ))
+        self.page = MagicMock()
+        self.monitor._pw = MagicMock()
+        self.launch = self.monitor._pw.chromium.launch_persistent_context = AsyncMock()
+        self.launch.return_value.pages = [self.page]
+        self.page.is_closed.return_value = False
+        self.page.url = "https://pahe.test/"
+        self.page.goto = AsyncMock(return_value=MagicMock(status=200))
+        self.page.content = AsyncMock(return_value=self.listing)
+        self.wait = self.page.locator.return_value.first.wait_for = AsyncMock()
+
+    async def test_proxy_is_required_and_isolated(self):
+        self.proxy.return_value = None
+        with self.assertRaisesRegex(RuntimeError, "پروکسی"):
+            await self.monitor.fetch_site_posts("pahe")
+        self.launch.assert_not_awaited()
+        self.monitor._browser_context.new_page.assert_not_called()
+        self.proxy.return_value = "socks5://127.0.0.1:10808"
+        await self.monitor.fetch_site_posts("pahe")
+        self.assertIs(await self.monitor._monitor_page("pahe"), self.page)
+        self.launch.assert_awaited_once()
+        options = self.launch.await_args.kwargs
+        self.assertEqual(options["proxy"], {"server": self.proxy.return_value})
+        self.assertNotIn("--no-proxy-server", options["args"])
+
+    async def test_http_mode_proxies_dns_and_redirects(self):
+        with patch.object(app.monitor_mod.cfg, "get", return_value=False), \
+                patch.object(app.monitor_mod.cloudscraper, "create_scraper") as create:
+            scraper = create.return_value
+            scraper.get.return_value.text = self.listing
+            await self.monitor._get_site_html("pahe")
+            url = "socks5h://127.0.0.1:10808"
+            scraper.proxies.update.assert_called_once_with({"http": url, "https": url})
+
+    async def test_failed_navigation_never_parses_stale_html(self):
+        self.page.goto.side_effect = RuntimeError("net::ERR_CONNECTION_FAILED")
+        with self.assertRaisesRegex(RuntimeError, "Chromium.*ERR_CONNECTION_FAILED"):
+            await self.monitor.fetch_site_posts("pahe")
+        self.assertEqual(self.page.goto.await_count, 2)
+        self.assertEqual(*self.page.goto.await_args_list)
+        self.page.content.assert_not_awaited()
+
+    async def test_chromium_error_document_is_not_a_listing(self):
+        self.page.url = "chrome-error://chromewebdata/"
+        with self.assertRaisesRegex(RuntimeError, "Chromium.*شبکه"):
+            await self.monitor.fetch_site_posts("pahe")
+        self.page.content.assert_not_awaited()
+
+    async def test_delayed_listing(self):
+        self.page.content.side_effect = ["<title>Loading</title>", self.listing]
+        post, = await self.monitor.fetch_site_posts("pahe")
+        self.assertEqual(post["title"], "Example")
+        self.wait.assert_awaited_once()
+
+    async def test_empty_listing_reports_document_without_query(self):
+        self.page.url = "https://other.test/?token=private"
+        self.page.content.return_value = "<title>Access denied</title>"
+        self.wait.side_effect = BrowserTimeout("timeout")
+        with self.assertRaisesRegex(RuntimeError, "Chromium.*HTTP 200.*other.test.*Access denied") as error:
+            await self.monitor.fetch_site_posts("pahe")
+        self.assertNotIn("private", str(error.exception))
+
+    async def test_late_challenge_keeps_manual_flow(self):
+        self.page.content.side_effect = ["<title>Loading</title>", "<title>Just a moment...</title>"]
+        self.wait.side_effect = BrowserTimeout("timeout")
+        with patch.object(self.monitor, "_wait_for_manual_captcha", return_value=self.listing) as manual:
+            post, = await self.monitor.fetch_site_posts("pahe")
+        manual.assert_awaited_once()
+        self.assertEqual(post["title"], "Example")
 
 
 class UIndexChecks(unittest.IsolatedAsyncioTestCase):
@@ -160,6 +245,32 @@ class DailyReport(unittest.IsolatedAsyncioTestCase):
         if path == "/season":
             return self.remote
         return {"checked": True, "files": ["Example.S01E01.mkv"]}
+
+    async def test_only_remaining_qualities_are_named(self):
+        from services.daily_activity_service import DailyActivityService
+
+        self.show["qualities"].extend(["480p", "2160p"])
+        self.remote["dirs"] = ["480p-EBTV"]
+        report = await self.tracker.build_daily_report()
+        self.assertIn("کیفیت‌های باقی‌مانده: 480p، 2160p", report)
+        self.assertNotIn("FullHD", report)
+
+        events = [dict(event="quality_added", category="Series", media_title="Example",
+                       episode="S01E02", path=str(self.folder / "FullHD" / "Example.S01E02.mkv"))]
+        self.enterContext(patch.object(DailyActivityService, "_read_day", return_value=events))
+        self.enterContext(patch("services.daily_activity_service.series_index_lines", return_value=[]))
+        self.enterContext(patch("services.eztv_tracker_service.eztv_tracker_service", self.tracker))
+        (self.folder / "720p-SoftSub").mkdir()
+        report = await DailyActivityService.build_report()
+        self.assertIn("کیفیت‌های باقی‌مانده: 2160p، 480p، 720p-SoftSub", report)
+        self.assertNotIn("FullHD", report)
+        self.remote["dirs"] = ["480p-EBTV", "2160p-HDR-x265", "720p-SoftSub"]
+        self.enterContext(patch.object(self.tracker, "_inspect_remote_directory",
+            side_effect=lambda path: self.remote if path == "/season" else
+            {"checked": True, "files": ["Example.S01E02.mkv"]}))
+        report = await DailyActivityService.build_report()
+        self.assertIn("همهٔ کیفیت‌ها موجودند", report)
+        self.assertNotIn("باقی‌مانده", report)
 
     async def test_soft_only_report(self):
         report = await self.tracker.build_daily_report()
@@ -405,19 +516,47 @@ class BotRoutes(unittest.IsolatedAsyncioTestCase):
 
     async def test_hairmova_link_from_chat_and_download_prompt(self):
         mod = app.download_handlers_mod
-        url = "https://business.hairmova.com/test/?sgt=sample"
+        url = "https://hairmova.com/short-boho-knotless-braids/?sgt=sample"
         status = AsyncMock()
         self.request.return_value = status
-        with patch.object(mod, "resolve_hairmova", AsyncMock(return_value="aBC34")) as resolve:
+        results = ["aBC34", "https://get-to.link/r?a=1&b=2"]
+        with patch.object(mod, "resolve_hairmova", AsyncMock(side_effect=results)) as resolve:
             for from_menu in (False, True):
                 if from_menu:
                     await self.feed(callback="menu:direct_dl")
                 _, result = await self.feed(command=url if from_menu else url.replace("https:", r"https\:"))
-                self.assertIn("<code>aBC34</code>", result.text)
+                expected = "https://get-to.link/r?a=1&amp;b=2" if from_menu else "<code>aBC34</code>"
+                self.assertIn(expected, result.text)
                 self.assertEqual(resolve.await_args.args[0], url)
             reply, = await self.feed(command=url.replace(".com/", ".com.example/"))
             self.assertIn("lnk:purpose:", str(reply.reply_markup))
             self.assertEqual(resolve.await_count, 2)
+
+    async def test_hairmova_requires_proxy_and_uses_it_for_navigation(self):
+        from core.proxy_manager import ProxyManager
+        from services import hairmova
+
+        url = "https://premium.hairmova.com/test/?sgt=sample"
+        with patch.object(ProxyManager, "get_proxy_url", return_value=None), patch.object(hairmova, "async_playwright") as driver:
+            with self.assertRaises(hairmova.HairmovaError):
+                await hairmova.resolve_hairmova(url, AsyncMock())
+            driver.assert_not_called()
+
+        requests = []
+
+        async def reject_tunnel(reader, writer):
+            requests.append(await reader.readline())
+            writer.write(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        async with await asyncio.start_server(reject_tunnel, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            with patch.object(ProxyManager, "get_proxy_url", return_value=f"http://127.0.0.1:{port}"):
+                with self.assertRaisesRegex(hairmova.HairmovaError, "V2Ray"):
+                    await hairmova.resolve_hairmova(url, AsyncMock())
+        self.assertTrue(any(line.startswith(b"CONNECT premium.hairmova.com:443 ") for line in requests))
 
     async def test_site_toggle_and_cancel_url(self):
         _, section = await self.feed(callback="monsite:toggle:psa")
@@ -484,6 +623,107 @@ class MonitorSubtitles(unittest.IsolatedAsyncioTestCase):
 
 
 class DownloadInputs(unittest.IsolatedAsyncioTestCase):
+    async def test_raw_series_quality_only(self):
+        from bot import download_handlers as mod
+
+        async def download(link, folder, **kwargs):
+            (folder / "Show.S01E01.mkv").write_bytes(b"video")
+
+        with (tempfile.TemporaryDirectory() as temp,
+              patch.object(mod.DownloaderService, "download", download),
+              patch.object(mod.MKVService, "clean_raw_episode") as clean,
+              patch.object(mod.eztv_tracker_service, "record_manual_video"),
+              patch("services.daily_activity_service.DailyActivityService.record_media_file")):
+            for name in ("720p-EBTV", "FullHD", "720p-EBTV-SoftSub", "720p-HardSub", "srt"):
+                folder = Path(temp) / "Show" / "S01" / name
+                clean.reset_mock()
+                videos = await mod._smart_download_pipeline_job(
+                    AsyncMock(), 123, "url", folder, defer_series_review=True,
+                )
+                self.assertEqual(clean.await_count, int(name in ("720p-EBTV", "FullHD")))
+                self.assertEqual(videos, [folder / "Show.S01E01.mkv"])
+
+    async def test_raw_episode_language_detection(self):
+        from services.mkv_service import MKVService
+        for props in ({"language": "per"}, {"language_ietf": "fa-IR"}, {"track_name": "زیرنویس فارسی"}):
+            self.assertTrue(MKVService._is_persian_subtitle({"type": "subtitles", "properties": props}))
+            self.assertFalse(MKVService._is_persian_subtitle({"type": "audio", "properties": props}))
+        info = {"tracks": [{"type": "subtitles", "properties": {"language": "eng", "track_name": "Default"}}]}
+        with patch.object(MKVService, "_inspect_tracks_with_mkvmerge", return_value=info):
+            await MKVService.clean_raw_episode(Path("untouched.mkv"))
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
+    async def test_clean_raw_episode_remux(self):
+        from services.mkv_service import MKVService
+
+        with tempfile.TemporaryDirectory() as temp:
+            sub = Path(temp) / "sample.srt"
+            sub.write_text("1\n00:00:00,000 --> 00:00:00,500\nTest\n")
+            for ext in ("mp4", "mkv"):
+                if ext == "mkv" and not shutil.which("mkvmerge"):
+                    continue
+                with self.subTest(ext=ext):
+                    video = Path(temp) / f"episode.{ext}"
+                    await asyncio.to_thread(subprocess.run, [
+                        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=64x64:d=1",
+                        "-f", "lavfi", "-i", "anullsrc=d=1", "-i", str(sub),
+                        "-map", "0", "-map", "1", "-map", "2", "-map", "2",
+                        "-c:s", "srt" if ext == "mkv" else "mov_text",
+                        "-metadata", "title=Foo", "-metadata", "comment=Bar",
+                        "-metadata:s:v", "title=Foo", "-metadata:s:a", "language=per",
+                        "-metadata:s:s:0", "language=fas", "-metadata:s:s:1", "language=eng",
+                        "-metadata:s:s:1", "handler_name=Other", str(video),
+                    ], check=True)
+                    await MKVService.clean_raw_episode(video)
+                    info = await MKVService._inspect_tracks_with_ffprobe(video)
+                    tags = info["container"]["properties"]["tags"]
+                    self.assertFalse({"title", "comment"} & set(tags))
+                    tracks = info["tracks"]
+                    self.assertEqual([t["type"] for t in tracks], ["video", "audio", "subtitles"])
+                    self.assertIn(tracks[1]["properties"]["language"], ("per", "fas"))
+                    self.assertEqual(tracks[2]["properties"]["language"], "eng")
+                    self.assertFalse(any(t["properties"]["track_name"] for t in tracks))
+
+    async def test_movie_raw_upload_requires_no_valid_local_farsi_subtitle(self):
+        mod = app.download_handlers_mod
+        message = AsyncMock()
+        message.chat.id = 1
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.object(mod.queue_engine, "add_task", new_callable=AsyncMock) as upload,
+            patch.object(mod, "_send_missing_remote_folder_upload_prompt") as prompt,
+            patch.object(mod, "_check_and_prompt_auto_softsub_for_new_quality") as soft,
+            patch.object(mod, "_extract_and_queue_fullhd_english_subtitle"),
+            patch.object(mod, "_schedule_fullhd_destination_automation") as encode,
+        ):
+            root = Path(temp) / "Movies" / "Film"
+            subs = root / "srt" / "FA"
+            subs.mkdir(parents=True)
+            video = root / "Film.mkv"
+            video.write_bytes(b"video")
+            cue = "1\n00:00:01,000 --> 00:00:02,000\nسلام\n"
+            (root / "srt" / "Film.en.srt").write_text(cue.replace("سلام", "Hello"))
+            fa = subs / "Film.fa.srt"
+            fa.touch()
+            info = dict(vid_path=video, remote_dir="/Film", should_auto_upload=True)
+            await mod._finalize_post_dl_rename_and_upload(message, info, video.name)
+            upload.assert_awaited_once()
+            upload.reset_mock()
+            soft.reset_mock()
+
+            fa.write_text(cue, encoding="utf-8")
+            self.assertFalse(mod._skip_raw_movie_upload(video, True, root))
+            self.assertFalse(mod._skip_raw_movie_upload(root / "SoftSub" / video.name, False, root))
+            for missing in (False, True):
+                info["ask_fullhd_e01"] = missing
+                await mod._finalize_post_dl_rename_and_upload(message, info, video.name)
+            await mod._process_selected_fullhd_source(message.bot, 1, video, root, False, "")
+            encode.assert_awaited_once()
+            upload.assert_not_awaited()
+            prompt.assert_not_awaited()
+            self.assertEqual(soft.await_count, 3)
+            self.assertTrue(video.is_file())
+
     async def test_series_workers_collect_new_episodes_once_and_skip_duplicates(self):
         mod = app.download_handlers_mod
         queue = app.queue_mod.QueueManager()
@@ -494,6 +734,7 @@ class DownloadInputs(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as temp, patch.object(mod, "queue_engine", queue), \
                 patch.object(mod.DownloaderService, "download", download), \
+                patch.object(mod.MKVService, "_inspect_tracks_with_mkvmerge", return_value={"tracks": []}), \
                 patch.object(mod.eztv_tracker_service, "record_manual_video"), \
                 patch.object(mod, "_prepare_series_review", new_callable=AsyncMock) as review, \
                 patch.object(mod, "_send_standard_name_confirmation_prompt", new_callable=AsyncMock) as single:

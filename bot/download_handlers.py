@@ -30,7 +30,7 @@ from core.queue_manager import (
 )
 from services.downloader_service import DownloaderService
 from services.eztv_tracker_service import eztv_tracker_service
-from services.hairmova import HairmovaError, is_hairmova_link, resolve_hairmova
+from services.hairmova import HAIRMOVA_HOSTS, HairmovaError, is_hairmova_link, resolve_hairmova
 from services.subtitle_service import SubtitleService
 from services.mkv_service import MKVService
 from services.monitor_service import monitor_service
@@ -77,7 +77,8 @@ def is_admin(user_id: int) -> bool:
 def _extract_batch_links(raw_text: str) -> list[str]:
     if not raw_text:
         return []
-    raw_text = raw_text.replace(r"https\://business.hairmova.com/", "https://business.hairmova.com/")
+    for host in HAIRMOVA_HOSTS:
+        raw_text = raw_text.replace(rf"https\://{host}/", f"https://{host}/")
     links: list[str] = []
     for line in raw_text.splitlines():
         clean = line.strip()
@@ -356,6 +357,17 @@ async def _prepare_fullhd_english_subtitle(
     return existing_en
 
 
+def _is_subtitle_output_dir(folder: Path) -> bool:
+    name = folder.name.casefold()
+    return name in ("softsub", "hardsub", "srt", "sub") or name.endswith(("-softsub", "-hardsub"))
+
+
+def _skip_raw_movie_upload(video: Path, is_series: bool, root: Path) -> bool:
+    if is_series or _is_subtitle_output_dir(video.parent):
+        return False
+    return bool(AutomationService.validated_local_fa_subtitles(root, root / "srt"))
+
+
 async def _process_selected_fullhd_source(
     bot: Bot,
     chat_id: int,
@@ -392,6 +404,12 @@ async def _process_selected_fullhd_source(
     )
     if source_already_handled:
         return
+
+    if _skip_raw_movie_upload(source_path, is_series, season_or_movie_dir):
+        return await _check_and_prompt_auto_softsub_for_new_quality(
+            bot, chat_id, source_path, is_series, season_or_movie_dir, episode_tag,
+            automated_background=automated_background,
+        )
 
     remote_dir = AutomationService.compute_server_remote_dir_for_local_path(source_path)
     try:
@@ -612,7 +630,22 @@ async def _smart_download_pipeline_job(
                     f"فایل‌ها برای بررسی در {quarantine_dir} نگه داشته شدند."
                 )
 
+        is_series, season_or_movie_dir, series_or_movie_title = _resolve_series_or_movie_context(dest_dir)
+        raw_quality = (
+            is_series and dest_dir.parent == season_or_movie_dir
+            and (AutomationService.QUALITY_TAG.search(dest_dir.name) or "fullhd" in dest_dir.name.casefold())
+            and not re.search(r"(?:soft|hard)[-_. ]?sub", dest_dir.name, re.I)
+        )
         for source_video in staged_videos:
+            if raw_quality:
+                failed_transfer = source_video
+                try:
+                    await MKVService.clean_raw_episode(source_video, progress_callback)
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"پاک‌سازی فایل خام ناموفق بود. فایل اصلی در {source_video} نگه داشته شد. {exc}"
+                    ) from exc
+                failed_transfer = None
             target_video = dest_dir / source_video.name
             if target_video.exists():
                 try:
@@ -669,8 +702,6 @@ async def _smart_download_pipeline_job(
         return []
 
     set_download_file_name(", ".join(path.name for path in new_videos))
-    is_series, season_or_movie_dir, series_or_movie_title = _resolve_series_or_movie_context(dest_dir)
-
     if is_series and not automated_background and (defer_series_review or len(new_videos) > 1):
         for index, video in enumerate(new_videos):
             if _is_480p_download(dest_dir, video):
@@ -816,7 +847,7 @@ async def _smart_download_pipeline_job(
                         automated_background=True,
                     )
                     continue
-                if should_auto_upload:
+                if should_auto_upload and not _skip_raw_movie_upload(vid, is_series, season_or_movie_dir):
                     await queue_engine.add_task(
                         "upload",
                         f"AutoUpload [{remote_folder_path}]: {vid.name}",
@@ -1242,7 +1273,9 @@ async def _schedule_fullhd_destination_automation(
         if local_soft_dir:
             local_soft_dir.mkdir(parents=True, exist_ok=True)
 
-        remote_base = f"{remote_root.rstrip('/')}/{base_name}" if "base" in names else None
+        remote_base = None
+        if "base" in names and (is_series or not fa_sub):
+            remote_base = f"{remote_root.rstrip('/')}/{base_name}"
         remote_soft = f"{remote_root.rstrip('/')}/{soft_name}" if soft_name else None
 
         if soft_name and (not fa_sub or not fa_sub.exists()):
@@ -1321,8 +1354,7 @@ async def _softsub_info(vid_path: Path, is_series: bool, season_or_movie_dir: Pa
         return
 
     # اگر خودِ پوشه از نوع SoftSub یا HardSub است، نیازی به سافت‌ساب مجدد نیست
-    parent_low = vid_path.parent.name.lower()
-    if parent_low in ("softsub", "hardsub", "srt", "sub") or parent_low.endswith(("-softsub", "-hardsub")):
+    if _is_subtitle_output_dir(vid_path.parent):
         return
 
     plan = await AutomationService.analyze_and_build_plan(
@@ -1702,7 +1734,13 @@ async def _finalize_post_dl_rename_and_upload(
     if info.get("movie_source_group"):
         await _register_named_movie_sources(bot, chat_id, season_or_movie_dir, info["movie_source_group"], vid_path)
 
-    if info.get("ask_fullhd_e01"):
+    skip_raw = _skip_raw_movie_upload(vid_path, is_ser, season_or_movie_dir)
+    if skip_raw:
+        done_txt = (
+            f"✅ نام فایل نهایی شد: `{vid_path.name}`\n"
+            "زیرنویس فارسی پیدا شد. فایل خام فقط روی سیستم می‌ماند."
+        )
+    elif info.get("ask_fullhd_e01"):
         confirmation = f"✅ نام فایل نهایی شد: <code>{html.escape(vid_path.name)}</code>"
         if isinstance(msg_or_call, CallbackQuery):
             await msg_or_call.message.edit_text(confirmation, parse_mode="HTML")
@@ -1715,7 +1753,7 @@ async def _finalize_post_dl_rename_and_upload(
             bot, chat_id, vid_path, is_ser, season_or_movie_dir, ep_tag,
         )
 
-    if info.get("should_auto_upload", True):
+    elif info.get("should_auto_upload", True):
         task = await queue_engine.add_task(
             "upload",
             f"AutoUpload [{remote_dir}]: {vid_path.name}",
@@ -3138,7 +3176,7 @@ async def receive_download_torrent(message: Message, state: FSMContext):
         await _render_download_folder_browser(message, state, workspace, page=0)
 
 
-@router.message(StateFilter(None), F.text.regexp(r"(magnet:\?xt=|https?://|https\\://business\.hairmova\.com/)"))
+@router.message(StateFilter(None), F.text.regexp(r"(magnet:\?xt=|https?://|https\\://(?:" + "|".join(map(re.escape, sorted(HAIRMOVA_HOSTS))) + r")/)"))
 async def catch_direct_links_in_chat(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):
         return

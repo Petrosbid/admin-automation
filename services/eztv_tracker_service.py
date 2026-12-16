@@ -1622,12 +1622,9 @@ class EZTVTrackerService:
                     f"<code>{tag}</code>"
                 )
                 lines.append(headline)
-                present = [html.escape(name) for name, detail in status["quality_folders"].items()
-                           if detail["present"]]
-                if present:
-                    lines.append("کیفیت‌های موجود: " + "، ".join(present))
                 if status["missing_qualities"]:
-                    lines.append("در انتظار: " + "، ".join(html.escape(q) for q in status["missing_qualities"]))
+                    missing = "، ".join(html.escape(q) for q in status["missing_qualities"])
+                    lines.append("کیفیت‌های باقی‌مانده: " + missing)
                 outputs = []
                 required = {str(name).casefold() for name in status["required_outputs"]}
                 for key, label in (("softsub", "سافت‌ساب"), ("hardsub", "هاردساب")):

@@ -167,6 +167,62 @@ class DailyActivityService:
             logging.exception("Could not read daily activity file %s", path)
         return events
 
+    @staticmethod
+    async def _remaining_qualities(
+        root: Path | None, tag: tuple[int, int] | None, show: dict[str, Any] | None
+    ) -> tuple[list[str], bool]:
+        from services.automation_service import AutomationService
+        from services.eztv_tracker_service import eztv_tracker_service as tracker
+
+        if root is None:
+            return [], False
+        remote = AutomationService.compute_server_remote_dir_for_local_path(root)
+        listing = await tracker._inspect_remote_directory(remote)
+        root_checked = bool(listing.get("checked") and not listing.get("unavailable_servers"))
+        checked = root_checked
+        remote_dirs = {name.casefold(): name for name in listing.get("dirs") or []}
+        local_dirs = {d.name.casefold(): d.name for d in root.iterdir() if d.is_dir()} if root.is_dir() else {}
+        folders = {**remote_dirs, **local_dirs}
+
+        # Configured alternatives count as a single quality, even if both folders exist.
+        groups = {}
+        configured = set()
+        for quality in (show["qualities"] if show else ()):
+            names = [name.casefold() for name in tracker._quality_folder_candidates(show, quality)]
+            groups[quality] = names
+            configured.update(names)
+        for key, name in folders.items():
+            if key not in configured and (
+                tracker._is_quality_folder_name(name) or key.endswith(("softsub", "hardsub"))
+            ):
+                groups[name] = [key]
+
+        def has_video(files):
+            if tag:
+                return bool(tracker._listed_episode_files(files, *tag))
+            return any(Path(name).suffix.lower() in AutomationService.VIDEO_EXTS for name in files)
+
+        missing = []
+        for label, keys in groups.items():
+            verified = root_checked
+            for key in keys:
+                if key in local_dirs and has_video(
+                    [f.name for f in (root / local_dirs[key]).iterdir() if f.is_file()]
+                ):
+                    break
+                if key in remote_dirs:
+                    info = await tracker._inspect_remote_directory(f"{remote.rstrip('/')}/{remote_dirs[key]}")
+                    if has_video(info.get("files") or []):
+                        break
+                    if not info.get("checked") or info.get("unavailable_servers"):
+                        verified = False
+            else:
+                if verified:
+                    missing.append(label)
+                else:
+                    checked = False
+        return sorted(missing, key=str.casefold), checked and bool(groups)
+
     @classmethod
     async def build_report(cls, report_date: date | str | None = None) -> str:
         if report_date is None:
@@ -192,64 +248,55 @@ class DailyActivityService:
                 )
             return title, episode
 
-        def quality_label(item: dict[str, Any]) -> str:
-            folder = str(item.get("quality_folder") or "").strip()
-            ignored = {"softsub", "hardsub", "srt", "sub"}
-            if folder and folder.casefold() not in ignored:
-                if re.search(
-                    r"(?i)(2160p|1080p|720p|480p|360p|fullhd)",
-                    folder,
-                ):
-                    return folder
-
-            source_text = " ".join(
-                str(item.get(key) or "")
-                for key in ("file_name", "source", "path")
-            )
-            match = re.search(
-                r"(?i)(?<!\d)(2160p|1080p|720p|480p|360p|fullhd)(?![a-z0-9])",
-                source_text,
-            )
-            if not match:
-                return ""
-            quality = "FullHD" if match.group(1).lower() == "fullhd" else match.group(1).lower()
-            if re.search(r"(?i)(x265|hevc)", source_text):
-                quality += "-x265"
-            return quality
-
-        labels = {
-            "quality_added": "کیفیت جدید",
-            "softsub_created": "سافت‌ساب",
-            "hardsub_created": "هاردساب",
-        }
-        media: dict[tuple[str, str], dict[str, set[str]]] = {}
+        media: dict[tuple[str, str, str], Path | None] = {}
         folders: set[tuple[str, str]] = set()
         targets: set[tuple[str, str]] = set()
         for item in events:
             event = item.get("event")
-            if event in labels:
-                qualities = media.setdefault(media_key(item), {}).setdefault(event, set())
-                quality = quality_label(item)
-                if quality:
-                    qualities.add(quality)
+            category = str(item.get("category") or "").strip().title()
+            if event in {"quality_added", "softsub_created", "hardsub_created"}:
+                key = (category, *media_key(item))
+                media.setdefault(key, None)
+                if item.get("path"):
+                    parent = Path(item["path"]).parent
+                    media[key] = next(
+                        (folder for folder in (parent, *parent.parents)
+                         if folder.name.casefold() == str(item.get("season") or key[1]).casefold()),
+                        parent.parent,
+                    )
             title = str(item.get("media_title") or "").strip()
             if event == "automation_folder_mirrored":
                 folders.add((title, str(item.get("season") or "").strip()))
-            category = str(item.get("category") or "").strip().title()
             if title and category in ("Series", "Anime"):
                 targets.add((category, str(item.get("folder_title") or title)))
 
         lines = [f"📊 <b>گزارش روزانه</b>  ·  <code>{target_day.isoformat()}</code>"]
         if media:
             lines.extend(["", f"🎬 <b>فیلم‌ها و قسمت‌های به‌روز‌شده ({len(media)})</b>"])
-            for (title, episode), changes in sorted(media.items())[:45]:
+            from services.eztv_tracker_service import eztv_tracker_service as tracker
+
+            shows = {
+                (show["category"], tracker._show_folder_name(show).casefold(), show["season"]): show
+                for show in tracker.get_shows()
+            }
+            for (category, title, episode), root in sorted(media.items())[:45]:
                 lines.append(f"• <b>{esc(title)}</b>  ·  <code>{esc(episode)}</code>")
-                details = []
-                for event, label in labels.items():
-                    if event in changes:
-                        names = "، ".join(sorted(changes[event], key=str.casefold))
-                        details.append(f"{label} {esc(names)}" if names else label)
-                lines.append("   " + "  |  ".join(details))
+                match = cls._episode_re.fullmatch(episode)
+                tag = (int(match[1]), int(match[2])) if match else None
+                show = shows.get((category, title.casefold(), tag[0])) if tag else None
+                try:
+                    if root is None and show:
+                        root = tracker._show_folder(show, tag[1])
+                    missing, checked = await cls._remaining_qualities(root, tag, show)
+                except OSError:
+                    logging.exception("Could not inspect media folder %s", root)
+                    missing, checked = [], False
+                if missing:
+                    lines.append("   کیفیت‌های باقی‌مانده: " + esc("، ".join(missing)))
+                elif checked:
+                    lines.append("   ✅ همهٔ کیفیت‌ها موجودند")
+                if not checked:
+                    lines.append("   ⚠️ بررسی کیفیت‌ها کامل نشد")
             if len(media) > 45:
                 lines.append(f"و {len(media) - 45} مورد دیگر")
 
