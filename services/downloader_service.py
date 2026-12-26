@@ -20,8 +20,29 @@ from core.queue_manager import set_download_file_name
 from services.fileq_service import download_fileq, is_fileq_url
 
 
+class _SafeQbtError(RuntimeError):
+    """Only fixed diagnostics and numeric HTTP statuses, never URLs or response bodies."""
+
+
 class _TorrentAlreadySubmittedError(RuntimeError):
     """The torrent was accepted by qBittorrent; do not fall back and start a duplicate download."""
+
+
+def _http_host(target: str) -> str:
+    try:
+        url = urlsplit(target)
+        return (url.hostname or "").rstrip(".") if url.scheme in {"http", "https"} else ""
+    except ValueError:
+        return ""
+
+
+def is_filekeeper_url(target: str) -> bool:
+    host = _http_host(target)
+    return host == "filekeeper.net" or host.endswith(".filekeeper.net")
+
+
+def is_edge_url(target: str) -> bool:
+    return _http_host(target).startswith("edge")
 
 
 def is_ipt_download(target: str) -> bool:
@@ -142,6 +163,10 @@ class DownloaderService:
         if private_torrent or is_ipt_download(target) or (local and b"7:privatei1e" in local.read_bytes()):
             return await cls._download_private_torrent(target, dest_dir, progress_callback)
 
+        # aria2 only receives HTTP proxies, so it would bypass SOCKS5.
+        if is_filekeeper_url(target) or is_edge_url(target):
+            return await cls._download_http_direct(target, dest_dir, progress_callback, require_proxy=True)
+
         if is_fileq_url(target):
             return await download_fileq(target, dest_dir, progress_callback)
 
@@ -185,7 +210,12 @@ class DownloaderService:
             await cls._download_qbt_webui_api(target, seed_dir, progress_callback, keep_seeding=True)
         except Exception as exc:
             # Never pass a private link to a command line or a non-seeding fallback.
-            raise RuntimeError(f"دانلود خصوصی با qBittorrent WebUI ناموفق بود. ({type(exc).__name__})") from None
+            tracking = isinstance(exc, _TorrentAlreadySubmittedError)
+            cause = exc.__cause__ if tracking and exc.__cause__ else exc
+            detail = str(cause) if isinstance(cause, _SafeQbtError) else type(cause).__name__
+            if tracking:
+                detail = f"پیگیری پس از ارسال تورنت: {detail}"
+            raise RuntimeError(f"دانلود خصوصی با qBittorrent WebUI ناموفق بود. ({detail})") from None
         finally:
             # Only an empty directory from a failed/cancelled submission can go.
             with suppress(OSError):
@@ -252,7 +282,7 @@ class DownloaderService:
                 deadline = time.monotonic() + 90
                 while (item := await find_new()) is None:
                     if time.monotonic() >= deadline:
-                        raise RuntimeError("شناسه یکتای تورنت در پوشه اختصاصی دانلود پیدا نشد.")
+                        raise _SafeQbtError("شناسه یکتای تورنت در پوشه اختصاصی دانلود پیدا نشد.")
                     await asyncio.sleep(2)
 
                 matched_hash = item["hash"]
@@ -273,7 +303,7 @@ class DownloaderService:
                     item = next((t for t in await list_torrents()
                                  if t["hash"].casefold() == matched_hash.casefold()), None)
                 if item is None:
-                    raise RuntimeError("تورنت پیش از تأیید تکمیل دانلود از qBittorrent حذف شد.")
+                    raise _SafeQbtError("تورنت پیش از تأیید تکمیل دانلود از qBittorrent حذف شد.")
             except Exception as exc:
                 # A fallback after submission would start a second download.
                 raise _TorrentAlreadySubmittedError(
@@ -301,16 +331,18 @@ class DownloaderService:
                 "username": settings.get("username", "admin"),
                 "password": settings.get("password", "adminpassword"),
             })
-            if login.status != 200 or (await login.text()).strip() == "Fails.":
-                raise RuntimeError(f"qBittorrent login failed (HTTP {login.status})")
+            if login.status not in (200, 204):
+                raise _SafeQbtError(f"qBittorrent login failed (HTTP {login.status})")
+            if login.status == 200 and (await login.text()).strip() == "Fails.":
+                raise _SafeQbtError(f"qBittorrent rejected login (HTTP {login.status}, Fails.)")
 
             async def list_torrents():
                 response = await session.get(f"{base}/torrents/info")
                 if response.status != 200:
-                    raise RuntimeError(f"qBittorrent info HTTP {response.status}")
+                    raise _SafeQbtError(f"qBittorrent info HTTP {response.status}")
                 items = await response.json()
                 if not isinstance(items, list):
-                    raise RuntimeError("Invalid qBittorrent torrent list")
+                    raise _SafeQbtError("Invalid qBittorrent torrent list")
                 return items
 
             data = aiohttp.FormData()
@@ -330,15 +362,17 @@ class DownloaderService:
 
             async def add():
                 response = await session.post(f"{base}/torrents/add", data=data)
-                if response.status not in (200, 202) or (await response.text()).strip() == "Fails.":
-                    raise RuntimeError(f"qBittorrent add failed (HTTP {response.status})")
+                if response.status not in (200, 202, 204):
+                    raise _SafeQbtError(f"qBittorrent add failed (HTTP {response.status})")
+                if response.status != 204 and (await response.text()).strip() == "Fails.":
+                    raise _SafeQbtError(f"qBittorrent rejected add (HTTP {response.status}, Fails.)")
 
             async def remove(torrent_hash, delete_files):
                 response = await session.post(f"{base}/torrents/delete", data={
                     "hashes": torrent_hash, "deleteFiles": "true" if delete_files else "false",
                 })
-                if response.status != 200:
-                    raise RuntimeError(f"qBittorrent delete HTTP {response.status}")
+                if response.status not in (200, 204):
+                    raise _SafeQbtError(f"qBittorrent delete HTTP {response.status}")
                 await response.read()
 
             return await cls._run_qbt_download(
@@ -439,18 +473,31 @@ class DownloaderService:
     async def _download_http_direct(
             url: str,
             dest_dir: Path,
-            progress_callback: Callable[[str], None] = None
+            progress_callback: Callable[[str], None] = None,
+            *, require_proxy: bool = False,
     ) -> Path:
-        filename = url.split("?")[0].rstrip("/").split("/")[-1] or "downloaded_video.mkv"
-        filename = safe_basename(filename, "downloaded_video.mkv")
-        if "." not in filename:
-            filename += ".mkv"
-        out_file = dest_dir / filename
-
+        edge = is_edge_url(url)
         connector = ProxyManager.get_aiohttp_connector()
-        async with aiohttp.ClientSession(connector=connector) as session:
+        timeout = None
+        if require_proxy:
+            if connector is None:
+                source = _http_host(url) if edge else "Filekeeper"
+                raise RuntimeError(f"برای دانلود از {source} پروکسی HTTP یا SOCKS5 را در تنظیمات فعال کنید.")
+            # Large videos can exceed aiohttp's default five-minute total timeout.
+            timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=120)
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
             async with session.get(url) as resp:
                 resp.raise_for_status()
+                filename = safe_basename(url.split("?")[0].rstrip("/").split("/")[-1], "downloaded_video.mkv")
+                if edge:
+                    # Signed edge paths can be opaque tokens longer than a Windows filename.
+                    if disposition := resp.content_disposition:
+                        filename = safe_basename(disposition.filename, filename)
+                    if len(filename.encode("utf-8")) > 240:
+                        filename = f"download_{uuid.uuid4().hex[:12]}.mkv"
+                if "." not in filename:
+                    filename += ".mkv"
+                out_file = dest_dir / filename
                 set_download_file_name(out_file.name)
                 total = int(resp.headers.get("Content-Length", 0))
                 downloaded = 0

@@ -53,6 +53,7 @@ RELOADABLE_MODULES_ORDER = [
     "services.ipt_watch",
     "services.eztv_tracker_service",
     "bot.keyboards",
+    "bot.rich_panel",
     "bot.queue_handlers",
     "bot.download_handlers",
     "bot.subtitle_handlers",

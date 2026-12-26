@@ -303,41 +303,97 @@ class DailyReport(unittest.IsolatedAsyncioTestCase):
             return self.remote
         return {"checked": True, "files": ["Example.S01E01.mkv"]}
 
-    async def test_only_remaining_qualities_are_named(self):
+    async def activity_report(self, filename="Example.S01E02.mkv", **details):
         from services.daily_activity_service import DailyActivityService
 
-        self.show["qualities"].extend(["480p", "2160p"])
-        self.remote["dirs"] = ["480p-EBTV"]
-        report = await self.tracker.build_daily_report()
-        self.assertIn("کیفیت‌های باقی‌مانده: 480p، 2160p", report)
-        self.assertNotIn("FullHD", report)
+        event = dict(event="quality_added", category="Series", media_title="Example",
+                     file_name=filename, path=str(self.folder / "FullHD" / filename))
+        event.update(details)
+        with (patch.object(DailyActivityService, "_read_day", return_value=[event]),
+              patch("services.daily_activity_service.series_index_lines", return_value=[]),
+              patch("services.eztv_tracker_service.eztv_tracker_service", self.tracker)):
+            return await DailyActivityService.build_report()
 
-        events = [dict(event="quality_added", category="Series", media_title="Example",
-                       episode="S01E02", path=str(self.folder / "FullHD" / "Example.S01E02.mkv"))]
-        self.enterContext(patch.object(DailyActivityService, "_read_day", return_value=events))
-        self.enterContext(patch("services.daily_activity_service.series_index_lines", return_value=[]))
-        self.enterContext(patch("services.eztv_tracker_service.eztv_tracker_service", self.tracker))
+    async def test_reports_check_each_existing_raw_folder_for_this_episode(self):
+        self.show["qualities"].extend(["480p", "2160p"])
+        self.remote["dirs"] = ["480p-EBTV", "fullhd", "720p-HardSub"]
+        (self.folder / "480p-RMTeam").mkdir()
+        (self.folder / "480p-RMTeam" / "Example.S01E02.mkv").touch()
+        (self.folder / "720p-A&B").mkdir()
+        (self.folder / "720p-A&B" / "Example.S02E02.mkv").touch()
+        (self.folder / "720p-A&B" / "Example.S01E02.srt").touch()
         (self.folder / "720p-SoftSub").mkdir()
-        report = await DailyActivityService.build_report()
-        self.assertIn("کیفیت‌های باقی‌مانده: 2160p، 480p، 720p-SoftSub", report)
-        self.assertNotIn("FullHD", report)
-        self.remote["dirs"] = ["480p-EBTV", "2160p-HDR-x265", "720p-SoftSub"]
+        (self.folder / "SRT").mkdir()
+        for report in (await self.tracker.build_daily_report(), await self.activity_report()):
+            self.assertIn("پوشه‌های خام بدون فایل این قسمت: 480p-EBTV، 720p-A&amp;B", report)
+            for name in ("FullHD", "fullhd", "480p-RMTeam", "2160p", "SRT", "تمام فایل‌های خام"):
+                self.assertNotIn(name, report)
+            self.assertIn("⏳ سافت‌ساب", report)
+            self.assertIn("⏳ هاردساب", report)
+
+    async def test_raw_complete_before_subtitles_and_independent_of_download_rules(self):
+        self.show["qualities"].append("2160p")
+        self.remote["dirs"] = ["720p-x265", "HardSub"]
         self.enterContext(patch.object(self.tracker, "_inspect_remote_directory",
             side_effect=lambda path: self.remote if path == "/season" else
             {"checked": True, "files": ["Example.S01E02.mkv"]}))
-        report = await DailyActivityService.build_report()
-        self.assertIn("همهٔ کیفیت‌ها موجودند", report)
-        self.assertNotIn("باقی‌مانده", report)
+        for report in (await self.tracker.build_daily_report(), await self.activity_report()):
+            self.assertIn("✅ تمام فایل‌های خام اضافه شده‌اند", report)
+            self.assertIn("⏳ سافت‌ساب", report)
+            self.assertIn("✅ هاردساب", report)
+            self.assertNotIn("2160p", report)
+        self.assertFalse((await self.tracker._episode_status(self.show, 2))["complete"])
+
+    async def test_untracked_episode_uses_season_and_episode_number(self):
+        (self.folder / "720p").mkdir()
+        (self.folder / "720p" / "Example.E01.mkv").touch()
+        report = await self.activity_report("Example.E02.mkv", media_title="Another", season="S01")
+        self.assertIn("S01E02", report)
+        self.assertIn("پوشه‌های خام بدون فایل این قسمت: 720p", report)
+        self.assertNotIn("FullHD", report)
+
+    async def test_no_raw_folders_is_not_complete(self):
+        (self.folder / "FullHD").rename(self.folder / "FullHD-SoftSub")
+        for report in (await self.tracker.build_daily_report(), await self.activity_report()):
+            self.assertIn("پوشهٔ خامی پیدا نشد", report)
+            self.assertNotIn("تمام فایل‌های خام", report)
+            self.assertIn("✅ سافت‌ساب", report)
+
+    async def test_unreadable_remote_folder_is_not_missing_or_complete(self):
+        self.remote["dirs"] = ["720p"]
+        self.enterContext(patch.object(self.tracker, "_inspect_remote_directory",
+            side_effect=lambda path: self.remote if path == "/season" else {"checked": False}))
+        for report in (await self.tracker.build_daily_report(), await self.activity_report()):
+            self.assertIn("وضعیت نامشخص پوشه‌های خام: 720p", report)
+            self.assertNotIn("بدون فایل", report)
+            self.assertNotIn("تمام فایل‌های خام", report)
+
+    async def test_multiple_outputs_do_not_mask_missing_subtitles(self):
+        for folder in ("720p-SoftSub", "480p-SoftSub", "720p-HardSub"):
+            (self.folder / folder).mkdir()
+        (self.folder / "720p-SoftSub" / "Example.S01E02.mkv").touch()
+        (self.folder / "720p-HardSub" / "Example.S01E02.mkv").touch()
+        for report in (await self.tracker.build_daily_report(), await self.activity_report()):
+            self.assertIn("✅ تمام فایل‌های خام اضافه شده‌اند", report)
+            self.assertIn("⏳ سافت‌ساب (480p-SoftSub)", report)
+            self.assertIn("✅ هاردساب", report)
+            self.assertNotIn("بدون فایل", report)
+
+    async def test_movie_report_still_checks_movie_folders(self):
+        (self.folder / "720p").mkdir()
+        report = await self.activity_report("Example.mkv", category="Movies")
+        self.assertIn("کیفیت‌های باقی‌مانده: 720p", report)
+        self.assertNotIn("FullHD", report)
 
     async def test_soft_only_report(self):
         report = await self.tracker.build_daily_report()
         self.assertIn("⏳ سافت‌ساب", report)
         self.assertNotIn("هاردساب", report)
-        self.assertNotIn("✅ همه کیفیت", report)
+        self.assertIn("✅ تمام فایل‌های خام اضافه شده‌اند", report)
         (self.folder / "720p-SoftSub").mkdir()
         (self.folder / "720p-SoftSub" / "Example.S01E02.mkv").touch()
         report = await self.tracker.build_daily_report()
-        self.assertIn("✅ همه کیفیت", report)
+        self.assertIn("✅ تمام فایل‌های خام اضافه شده‌اند", report)
         self.assertIn("✅ سافت‌ساب", report)
         self.assertNotIn("هاردساب", report)
         self.assertEqual(self.outputs, ["softsub", "hardsub"])
@@ -348,20 +404,23 @@ class DailyReport(unittest.IsolatedAsyncioTestCase):
         self.remote["dirs"] = ["720p-HardSub"]
         report = await self.tracker.build_daily_report()
         self.assertIn("⏳ هاردساب", report)
-        self.assertNotIn("✅ همه کیفیت", report)
+        self.assertIn("✅ تمام فایل‌های خام اضافه شده‌اند", report)
         self.remote["dirs"] = []
         (self.folder / "HardSub").mkdir()
         self.assertIn("⏳ هاردساب", await self.tracker.build_daily_report())
         (self.folder / "HardSub" / "Example.S01E02.mkv").touch()
         report = await self.tracker.build_daily_report()
         self.assertIn("✅ هاردساب", report)
-        self.assertIn("✅ همه کیفیت", report)
+        self.assertIn("✅ تمام فایل‌های خام اضافه شده‌اند", report)
 
     async def test_incomplete_server_listing_keeps_requirements(self):
         for info in ({"checked": False}, {"checked": True, "unavailable_servers": [{"id": "backup"}]}):
             self.remote = info
             status = await self.tracker._episode_status(self.show, 2)
             self.assertIn("hardsub", status["required_outputs"])
+            report = await self.tracker.build_daily_report()
+            self.assertNotIn("تمام فایل‌های خام", report)
+            self.assertIn("⚠️", report)
 
 
 class AvaMovieCaptcha(unittest.IsolatedAsyncioTestCase):
@@ -450,12 +509,15 @@ class BotRoutes(unittest.IsolatedAsyncioTestCase):
         with patch.object(queues.queue_engine, "get_queue_summary", return_value=tasks), \
                 patch.object(queues.queue_engine, "pending_lists", {}):
             panel = (await self.feed(callback="menu:queues"))[-1]
-            self.assertIn("صفحه 1 از 1", panel.text)
-            self.assertEqual(panel.text.count("series-test"), 1)
-            self.assertIn("single", panel.text)
+            self.assertIsNone(panel.text)
+            self.assertTrue(panel.rich_message.is_rtl)
+            self.assertIn("صفحه 1 از 1", panel.rich_message.html)
+            self.assertEqual(panel.rich_message.html.count("<code>series-test</code>"), 1)
+            self.assertIn('data="qgroup:series-test:0"', panel.rich_message.html)
+            self.assertIn("single", panel.rich_message.html)
             details = (await self.feed(callback="qgroup:series-test:0"))[-1]
-            self.assertIn("صفحه 1 از 2", details.text)
-            self.assertNotIn("single", details.text)
+            self.assertIn("صفحه 1 از 2", details.rich_message.html)
+            self.assertNotIn("single", details.rich_message.html)
 
     async def test_subtitle_count_menu_and_queue(self):
         service = app.monitor_mod.monitor_service
@@ -494,7 +556,8 @@ class BotRoutes(unittest.IsolatedAsyncioTestCase):
         item = {"title": "Example Movie 2160p", "link": "https://iptorrents.com/download.php/1?secret"}
         with patch.object(mod.eztv_tracker_service, "fetch_iptorrents", return_value=[item]), \
                 patch.object(mod, "_enqueue_batch_downloads", return_value=["test"]) as enqueue:
-            menu, = await self.feed(callback="menu:direct_dl")
+            _, menu = await self.feed(callback="menu:direct_dl")
+            self.assertIn("<details>", menu.rich_message.html)
             self.assertIn("ipt:feed", str(menu.reply_markup))
             page = (await self.feed(callback="ipt:feed"))[-1]
             self.assertIn(item["title"], page.text)
@@ -509,12 +572,14 @@ class BotRoutes(unittest.IsolatedAsyncioTestCase):
     async def test_private_watch_requires_quality_destination_and_can_be_cancelled(self):
         service = app.eztv_mod.eztv_tracker_service.ipt_watch
         self.enterContext(patch.dict(os.environ, IPTORRENTS_RSS_URL="https://iptorrents.com/test"))
-        menu, = await self.feed(callback="menu:direct_dl")
+        _, menu = await self.feed(callback="menu:direct_dl")
         self.assertIn("ipt:watch:0", str(menu.reply_markup))
         await self.feed(callback="ipt:watch:0")
         invalid, = await self.feed(command="Example")
         self.assertIn("کیفیت", invalid.text)
         browser, = await self.feed(command="Example S01E02 FullHD")
+        self.assertEqual(type(browser).__name__, "SendRichMessage")
+        self.assertIn("رصد خصوصی", browser.rich_message.html)
         self.assertIn("ثبت رصد", str(browser.reply_markup))
         self.assertFalse(service.pending(123, 123))
         await self.feed(callback="dlnav:select_here")
@@ -727,6 +792,79 @@ class BotRoutes(unittest.IsolatedAsyncioTestCase):
         _, screen = await self.feed(callback="menu:queues")
         self.assertIn("qpage:0", str(screen.reply_markup))
         self.assertIn("menu:home", str(screen.reply_markup))
+
+    async def test_rich_queue_actions_follow_actual_position(self):
+        from bot import queue_handlers as queues
+        jobs = {k: app.queue_mod.QueueTask(k, "upload", "A&B <file>", AsyncMock()) for k in "abc"}
+        active = app.queue_mod.QueueTask("run", "upload", "running", AsyncMock(),
+                                        status="در حال اجرا", progress="25% (5/20 MB) | 2 MB/s | ETA: 00:08")
+        engine = queues.queue_engine
+        with patch.object(engine, "tasks", jobs), patch.object(engine, "pending_lists", {"upload": list(jobs)}), \
+                patch.object(engine, "get_queue_summary", return_value=[active, *jobs.values()]):
+            screen = (await self.feed(callback="menu:queues"))[-1]
+            body = screen.rich_message.html
+            self.assertIn("A&amp;B &lt;file&gt;", body)
+            self.assertIn("25.0%", body)
+            self.assertIn("00:08", body)
+            self.assertIn("qcancel:run:0", body)
+            self.assertNotIn("qprio:up:a:0", body)
+            self.assertIn("qprio:top:b:0", body)
+            self.assertNotIn("qprio:down:c:0", body)
+            self.assertNotIn("qprio", str(screen.reply_markup))
+            moved = (await self.feed(callback="qprio:top:b:0"))[-1]
+            self.assertNotIn("qprio:up:b:0", moved.rich_message.html)
+            self.assertEqual(engine.pending_lists["upload"], list("bac"))
+
+    async def test_rich_file_browser_selection_and_pagination(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(app.cfg._data["paths"], workspace_dir=temp), \
+                patch.object(app.main_handlers_mod.AutomationService, "ensure_workspace_root_categories"):
+            for idx in range(16):
+                (Path(temp) / f"A&B {idx:02}.mkv").touch()
+            screen = (await self.feed(callback="menu:file_mgr"))[-1]
+            self.assertIn("A&amp;B 00.mkv", screen.rich_message.html)
+            self.assertNotIn("fitem:", str(screen.reply_markup))
+            self.assertIn("fpage:1", str(screen.reply_markup))
+            page = (await self.feed(callback="fpage:1"))[-1]
+            self.assertIn('data="fitem:15"', page.rich_message.html)
+            self.assertNotIn("A&amp;B 00.mkv", page.rich_message.html)
+            selected = (await self.feed(callback="fitem:15"))[-1]
+            self.assertIn("✅ A&amp;B 15.mkv", selected.rich_message.html)
+            self.assertIn("fact:batch_rename", str(selected.reply_markup))
+            self.assertIn("vact:extract_sub", str(selected.reply_markup))
+            cleared = (await self.feed(callback="fact:clear_selection"))[-1]
+            self.assertNotIn("fact:batch_delete", str(cleared.reply_markup))
+            home = (await self.feed(callback="menu:home"))[-1]
+            self.assertIsNone(home.rich_message)
+            self.assertIn("پنل مدیریت رسانه", home.text)
+
+    async def test_rich_monitor_keeps_site_actions_after_check(self):
+        service = app.monitor_mod.monitor_service
+        sites = {"psa": dict(title="A&B", enabled=True, url="https://test/?x=1&y=2"),
+                 "yts": dict(title="YTS", enabled=False, url="https://test/")}
+        with patch.object(service, "get_all_sites_config", return_value=sites), \
+                patch.object(service, "check_all_sites_once", return_value={"psa": 3, "yts": 0}):
+            screen = (await self.feed(callback="mon:check_now"))[-1]
+            body = screen.rich_message.html
+            self.assertIn("<table", body)
+            self.assertIn('data="mon:latest:psa"', body)
+            self.assertIn("A&amp;B", body)
+            self.assertIn("3 پست جدید", body)
+            self.assertIn("<td>—</td>", body)
+            self.assertIn("mon:toggle", str(screen.reply_markup))
+
+    async def test_rejected_rich_panel_preserves_actions_and_unchanged_edit_is_silent(self):
+        from aiogram.exceptions import TelegramBadRequest
+        from aiogram.methods import EditMessageText
+        error = TelegramBadRequest(method=EditMessageText(), message="unsupported rich message")
+        self.request.side_effect = [True, error, True]
+        _, rich, fallback = await self.feed(callback="menu:monitor")
+        self.assertTrue(rich.rich_message.is_rtl)
+        self.assertIsNone(fallback.rich_message)
+        self.assertNotIn("<tg-button", fallback.text)
+        self.assertIn("mon:latest:psa", str(fallback.reply_markup))
+        self.assertIn("menu:home", str(fallback.reply_markup))
+        self.request.side_effect = [True, TelegramBadRequest(method=rich, message="message is not modified")]
+        self.assertEqual(len(await self.feed(callback="menu:monitor")), 2)
 
 
 class MonitorSubtitles(unittest.IsolatedAsyncioTestCase):
@@ -1050,6 +1188,101 @@ class DownloadInputs(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(target.read_bytes(), b"complete")
             self.assertFalse(list(Path(temp).glob("*.part")))
 
+    def test_pasted_edge_markdown_keeps_one_signed_url(self):
+        from bot.download_handlers import _extract_batch_links
+
+        url = "https://edge01.fetchio.cc/f/opaque_token?sig=abc&v=2&sig2=xyz"
+        label = url.replace("_", r"\_")
+        target = url.replace("&", r"\&")
+        self.assertEqual(_extract_batch_links(f"[{label}]({target})\n{url}"), [url])
+
+    async def test_filekeeper_and_edge_stream_through_socks5(self):
+        from core.proxy_manager import ProxyManager
+        from services.downloader_service import DownloaderService
+
+        requests = []
+
+        async def serve_video(reader, writer):
+            # Accept a SOCKS5 tunnel and serve the file without contacting the site.
+            await reader.readexactly(3)
+            writer.write(b"\x05\x00")
+            header = await reader.readexactly(5)
+            host = await reader.readexactly(header[4])
+            port = int.from_bytes(await reader.readexactly(2), "big")
+            writer.write(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x50")
+            requests.append((host, port, await reader.readuntil(b"\r\n\r\n")))
+            writer.write(b"HTTP/1.1 200 OK\r\n")
+            if host == b"edge01.fetchio.cc":
+                writer.write(b'Content-Disposition: attachment; filename="../Show.S01E02.mp4"\r\n')
+            writer.write(b"Content-Length: 5\r\nConnection: close\r\n\r\nvideo")
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        async with await asyncio.start_server(serve_video, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            with (tempfile.TemporaryDirectory() as temp,
+                  patch.object(ProxyManager, "get_proxy_url", return_value=f"socks5://127.0.0.1:{port}"),
+                  patch.object(DownloaderService, "_download_aria2") as aria):
+                url = "http://FS2.filekeeper.net:8443/d/token/Show[Group].mkv?key=abc"
+                await DownloaderService.download(url, Path(temp))
+                self.assertEqual((Path(temp) / "Show[Group].mkv").read_bytes(), b"video")
+                path = "/f/" + "a_b-" * 200 + "?sig=abc&v=2&sig2=xyz"
+                await DownloaderService.download("http://EDGE01.fetchio.cc" + path, Path(temp))
+                self.assertEqual((Path(temp) / "Show.S01E02.mp4").read_bytes(), b"video")
+                await DownloaderService.download("http://edge02.fetchio.cc" + path, Path(temp))
+                fallback, = Path(temp).glob("download_*.mkv")
+                self.assertEqual(fallback.read_bytes(), b"video")
+                aria.assert_not_awaited()
+        self.assertEqual(requests[0][:2], (b"fs2.filekeeper.net", 8443))
+        self.assertIn(b"?key=abc HTTP/", requests[0][2])
+        self.assertEqual(requests[1][:2], (b"edge01.fetchio.cc", 80))
+        self.assertIn(f"GET {path} HTTP/".encode(), requests[1][2])
+
+    async def test_filekeeper_and_edge_proxy_failure_never_retries_directly(self):
+        from aiohttp_socks import ProxyError
+        from core.proxy_manager import ProxyManager
+        from services.downloader_service import DownloaderService
+
+        tunnels = []
+
+        async def reject_tunnel(reader, writer):
+            tunnels.append(await reader.readuntil(b"\r\n\r\n"))
+            writer.write(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        async with await asyncio.start_server(reject_tunnel, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            with (tempfile.TemporaryDirectory() as temp,
+                  patch.object(ProxyManager, "get_proxy_url", return_value=f"http://127.0.0.1:{port}"),
+                  patch.object(DownloaderService, "_download_aria2") as aria):
+                for host in ("fs2.filekeeper.net:8443", "edge01.fetchio.cc"):
+                    with self.assertRaises(ProxyError):
+                        await DownloaderService.download(f"https://{host}/d/token/Show.mkv", Path(temp))
+                aria.assert_not_awaited()
+        self.assertTrue(tunnels[0].startswith(b"CONNECT fs2.filekeeper.net:8443 "))
+        self.assertTrue(tunnels[1].startswith(b"CONNECT edge01.fetchio.cc:443 "))
+
+    async def test_required_proxy_matches_only_filekeeper_and_edge_hosts(self):
+        from core.proxy_manager import ProxyManager
+        from services.downloader_service import DownloaderService
+
+        with (tempfile.TemporaryDirectory() as temp,
+              patch.object(ProxyManager, "get_proxy_url", return_value=None),
+              patch("aiohttp.ClientSession") as session,
+              patch.object(DownloaderService, "_download_aria2") as aria):
+            for host in ("filekeeper.net", "fs2.filekeeper.net:8443", "edge01.fetchio.cc", "EDGE-cdn.example:8443"):
+                with self.assertRaisesRegex(RuntimeError, "پروکسی"):
+                    await DownloaderService.download(f"https://{host}/d/token/Show.mkv", Path(temp))
+            session.assert_not_called()
+            aria.assert_not_awaited()
+            for host in ("notfilekeeper.net", "filekeeper.net.example", "cdn.edge01.fetchio.cc", "edge@cdn.example"):
+                url = f"https://{host}/edge01/Show.mkv?site=filekeeper.net&cdn=edge01.fetchio.cc"
+                await DownloaderService.download(url, Path(temp))
+                aria.assert_awaited_with(url, Path(temp), None)
+
     async def test_drive_file_uses_installed_api(self):
         from services.downloader_service import DownloaderService
         with tempfile.TemporaryDirectory() as temp, patch("gdown.download", autospec=True) as download:
@@ -1159,6 +1392,25 @@ class PrivateTorrents(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             await service.stop()
             enqueue.assert_not_awaited()
+
+    async def test_nyaa_requires_proxy_for_both_feeds(self):
+        config = {"nyaa_feed_url": "https://primary.test", "nyaa_fallback_feed_url": "https://backup.test"}
+        with patch.object(self.tracker, "get_config", return_value=config), \
+                patch("core.proxy_manager.ProxyManager.get_aiohttp_connector") as connector, \
+                patch("aiohttp.ClientSession") as session:
+            connector.return_value = None
+            with self.assertRaisesRegex(RuntimeError, "Nyaa"):
+                await self.tracker._fetch_feed("Anime")
+            session.assert_not_called()
+            proxies = [object(), object()]
+            connector.side_effect = proxies
+            session.side_effect = asyncio.TimeoutError
+            with self.assertRaises(asyncio.TimeoutError):
+                await self.tracker._fetch_feed("Anime")
+            self.assertEqual([call.kwargs["connector"] for call in session.call_args_list], proxies)
+            with self.assertRaises(asyncio.TimeoutError):
+                await self.tracker._fetch_feed("Series")
+            self.assertIsNone(session.call_args.kwargs["connector"])
 
     async def test_private_feed_rejects_detail_pages_and_hides_credentials(self):
         tracker = self.tracker
@@ -1283,6 +1535,43 @@ class PrivateTorrents(unittest.IsolatedAsyncioTestCase):
         seed, staging = paths
         self.assertEqual((seed / "test.mkv").read_bytes(), b"seed")
         self.assertFalse(staging.exists())
+
+    async def test_private_webui_no_content(self):
+        from services.downloader_service import DownloaderService
+        session = AsyncMock()
+        session.post.return_value.status = 204
+        session.get.return_value.status = 200
+        session.get.return_value.json.side_effect = [
+            [], [{"hash": "a" * 40, "progress": 1, "save_path": str(self.root.resolve())}],
+        ]
+        with patch("aiohttp.ClientSession") as client:
+            client.return_value.__aenter__.return_value = session
+            result = await DownloaderService._download_qbt_webui_api(
+                self.link, self.root, keep_seeding=True)
+        self.assertEqual(result, self.root)
+        self.assertEqual(session.post.await_count, 2)
+        session.post.return_value.text.assert_not_awaited()
+
+    async def test_private_webui_reports_safe_failure_stage(self):
+        from services.downloader_service import DownloaderService
+        session = AsyncMock()
+        ok = AsyncMock(status=200)
+        ok.text.return_value = "Ok."
+        ok.json.return_value = []
+        rejected = AsyncMock(status=200)
+        rejected.text.return_value = "Fails."
+        with patch("aiohttp.ClientSession") as client:
+            client.return_value.__aenter__.return_value = session
+            for posts, reads, expected in [
+                ([rejected], [], "rejected login.*200"),
+                ([ok, rejected], [ok], "rejected add.*200"),
+                ([ok, ok], [ok, AsyncMock(status=403)], "info HTTP 403"),
+            ]:
+                session.post.side_effect = posts
+                session.get.side_effect = reads
+                with self.assertRaisesRegex(RuntimeError, expected) as failure:
+                    await DownloaderService.download(self.link, self.root, private_torrent=True)
+                self.assertNotIn(self.link, str(failure.exception))
 
     async def test_private_file_never_falls_back_to_nonseeding_client(self):
         from services.downloader_service import DownloaderService as service
@@ -1473,6 +1762,33 @@ class ProcessCancellation(unittest.IsolatedAsyncioTestCase):
 
 
 class QueueLifecycle(unittest.IsolatedAsyncioTestCase):
+    async def test_download_runtimes_for_all_files(self):
+        from core.queue_manager import QueueManager
+        from services.mkv_service import MKVService
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        files = [root / f"part{i}.mkv" for i in range(7)] + [root / "last.mp4"]
+        for path in files:
+            path.touch()
+        manager = MagicMock(QUEUE_LABELS=QueueManager.QUEUE_LABELS)
+        manager._notify_admins = AsyncMock()
+        task = MagicMock(batch_id=None, args=[], queue_type="download")
+
+        def metadata(value):
+            return {"container": {"properties": {"duration": value}}}
+
+        with patch.object(MKVService, "_inspect_tracks_with_mkvmerge",
+                          side_effect=[metadata(i * 10**9) for i in range(1, 8)] + [OSError()]), \
+             patch.object(MKVService, "_inspect_tracks_with_ffprobe",
+                          side_effect=[metadata("89999.9996"), metadata("N/A")]):
+            await QueueManager._send_completion_notification(manager, task, files)
+            self.assertEqual(await MKVService.playback_duration(files[-1]), "نامشخص")
+        message = manager._notify_admins.await_args.args[0]
+        for i, path in enumerate(files[:-1], 1):
+            self.assertIn(path.name, message)
+            self.assertIn(f"00:00:0{i}.000", message)
+        self.assertIn("25:00:00.000", message)
+
     async def test_one_server_prompt_per_series_destination(self):
         from services.cuteftp_service import ServerSelectionRequired
         queue = app.queue_mod.QueueManager()
@@ -1573,10 +1889,14 @@ class SubtitleReviewChecks(unittest.IsolatedAsyncioTestCase):
         await self.h.cb_review_timing(self.call, self.state)
 
     async def test_reuse_requires_review_and_preserves_original_during_upload(self):
+        self.enterContext(patch.object(self.h.MKVService, "playback_duration",
+                                       side_effect=["00:42:11.123", "00:42:12.456"] + ["00:42:12.456"] * 8))
         await self.h._execute_smart_automation_batch(self.call, self.state, self.qualities, [], True)
+        self.assertIn("00:42:11.123", (await self.state.get_data())["timing_header"])
         for action in ("sync", "fa0", "en0", "yes"):
             await self.decide(action)
         data = await self.state.get_data()
+        self.assertIn("00:42:12.456", data["timing_header"])
         synced = Path(data["timing_choices"][0])
         self.assertIn("00:00:03,000", synced.read_text(encoding="utf-8-sig"))
         await self.decide("use0")

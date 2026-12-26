@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import aiohttp
 
 from core.config_loader import cfg
+from core.proxy_manager import ProxyManager
 from core.queue_manager import download_display_name, queue_engine
 from services.automation_service import AutomationService
 from services.cuteftp_service import CuteFTPService
@@ -504,21 +505,25 @@ class EZTVTrackerService:
         else:
             feed_url = str(config.get("feed_url") or "https://myrss.org/eztv").strip()
         try:
-            return await self._fetch_feed_url(feed_url)
+            return await self._fetch_feed_url(feed_url, require_proxy=category == "Anime")
         except (aiohttp.ClientError, asyncio.TimeoutError, ET.ParseError) as exc:
             fallback = str(config.get("nyaa_fallback_feed_url") or "").strip()
             if category != "Anime" or not fallback or fallback == feed_url:
                 raise
             logging.info("Primary Nyaa RSS unavailable (%s); trying %s", exc, fallback)
-            return await self._fetch_feed_url(fallback)
+            return await self._fetch_feed_url(fallback, require_proxy=True)
 
-    async def _fetch_feed_url(self, feed_url: str) -> list[dict[str, Any]]:
+    async def _fetch_feed_url(self, feed_url: str, *, require_proxy: bool = False) -> list[dict[str, Any]]:
+        connector = ProxyManager.get_aiohttp_connector() if require_proxy else None
+        if require_proxy and connector is None:
+            raise RuntimeError("برای خواندن RSS از Nyaa، پروکسی را تنظیم و فعال کنید.")
         timeout = aiohttp.ClientTimeout(total=45, connect=20)
         headers = {
             "User-Agent": "Mozilla/5.0 (compatible; AdminAutomationRSS/1.0)",
             "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*",
         }
         async with aiohttp.ClientSession(
+            connector=connector,
             timeout=timeout,
             headers=headers,
             trust_env=False,
@@ -1466,30 +1471,30 @@ class EZTVTrackerService:
             if child.is_dir()
         } if season_dir.is_dir() else {}
 
-        # Show only configured alternatives that physically exist locally/on the server.
-        # If none exists yet, keep one canonical expected folder instead of listing every
-        # mutually exclusive option (e.g. both 480p-RMTeam and 480p-EBTV).
-        actual_name_map = {**remote_name_map, **local_name_map}
-        configured_candidates: dict[str, list[str]] = {}
-        candidate_names: dict[str, str] = {}
-        for quality in show["qualities"]:
-            names = self._quality_folder_candidates(show, quality)
-            existing_names = [
-                actual_name_map[name.casefold()]
-                for name in names
-                if name.casefold() in actual_name_map
-            ]
-            selected_names = existing_names or names[:1]
-            configured_candidates[quality] = selected_names
-            for name in selected_names:
-                candidate_names.setdefault(name.casefold(), name)
-
-        for folded, name in actual_name_map.items():
-            if self._is_quality_folder_name(name):
-                candidate_names.setdefault(folded, name)
-
+        # Scheduling groups alternative names, but reports check each real folder.
+        configured_candidates = {
+            quality: self._quality_folder_candidates(show, quality)
+            for quality in show["qualities"]
+        }
+        configured_names = {
+            name.casefold() for names in configured_candidates.values() for name in names
+        }
+        remote_checked = bool(remote_root_info.get("checked"))
+        remote_unavailable = list(remote_root_info.get("unavailable_servers") or [])
+        root_verified = remote_checked and not remote_unavailable
         quality_folders: dict[str, dict[str, Any]] = {}
-        for folded, name in sorted(candidate_names.items(), key=lambda item: item[1].casefold()):
+        outputs = {"softsub": {}, "hardsub": {}}
+        actual_name_map = {**remote_name_map, **local_name_map}
+        for folded, name in sorted(actual_name_map.items()):
+            if "softsub" in folded:
+                folders = outputs["softsub"]
+            elif folded.endswith("hardsub"):
+                folders = outputs["hardsub"]
+            elif folded in configured_names or self._is_quality_folder_name(name):
+                folders = quality_folders
+            else:
+                continue
+
             local_name = local_name_map.get(folded, name)
             local_dir = season_dir / local_name
             local_files = (
@@ -1499,16 +1504,21 @@ class EZTVTrackerService:
             )
             remote_actual_name = remote_name_map.get(folded)
             remote_files: list[str] = []
+            verified = root_verified
             if remote_actual_name:
                 remote_path = f"{remote_root.rstrip('/')}/{remote_actual_name}"
                 remote_info = await self._inspect_remote_directory(remote_path)
+                verified = verified and bool(
+                    remote_info.get("checked") and not remote_info.get("unavailable_servers")
+                )
                 remote_files = self._listed_episode_files(
                     list(remote_info.get("files", []) or []),
                     show["season"],
                     episode,
                 )
 
-            quality_folders[name] = {
+            folders[name] = {
+                "verified": verified or bool(local_files or remote_files),
                 "local": bool(local_files),
                 "remote": bool(remote_files),
                 "present": bool(local_files or remote_files),
@@ -1528,44 +1538,10 @@ class EZTVTrackerService:
             for quality, names in configured_candidates.items()
         }
 
-        # The season's folders identify expected outputs even before this episode is encoded.
-        hard_folders = {
-            key for key in actual_name_map if key == "hardsub" or key.endswith("-hardsub")
-        }
-        output_names = {
-            key: name for key, name in actual_name_map.items()
-            if "softsub" in key or key in hard_folders
-        }
-        soft_local = False
-        soft_remote = False
-        hard_local = False
-        hard_remote = False
-
-        for folded, name in output_names.items():
-            local_name = local_name_map.get(folded, name)
-            local_dir = season_dir / local_name
-            local_files = (
-                self._find_episode_files(local_dir, show["season"], episode)
-                if local_dir.is_dir()
-                else []
-            )
-            remote_files: list[str] = []
-            remote_actual_name = remote_name_map.get(folded)
-            if remote_actual_name:
-                remote_path = f"{remote_root.rstrip('/')}/{remote_actual_name}"
-                remote_info = await self._inspect_remote_directory(remote_path)
-                remote_files = self._listed_episode_files(
-                    list(remote_info.get("files", []) or []),
-                    show["season"],
-                    episode,
-                )
-
-            if "softsub" in folded:
-                soft_local = soft_local or bool(local_files)
-                soft_remote = soft_remote or bool(remote_files)
-            if folded in hard_folders:
-                hard_local = hard_local or bool(local_files)
-                hard_remote = hard_remote or bool(remote_files)
+        soft_local = any(item["local"] for item in outputs["softsub"].values())
+        soft_remote = any(item["remote"] for item in outputs["softsub"].values())
+        hard_local = any(item["local"] for item in outputs["hardsub"].values())
+        hard_remote = any(item["remote"] for item in outputs["hardsub"].values())
 
         soft_present = soft_local or soft_remote
         hard_present = hard_local or hard_remote
@@ -1573,9 +1549,7 @@ class EZTVTrackerService:
         if not isinstance(required_outputs, list):
             required_outputs = ["softsub", "hardsub"]
         # A failed listing cannot rule out a HardSub folder on another server.
-        remote_checked = bool(remote_root_info.get("checked", False))
-        remote_unavailable = list(remote_root_info.get("unavailable_servers", []) or [])
-        if not hard_folders and remote_checked and not remote_unavailable:
+        if not outputs["hardsub"] and root_verified:
             required_outputs = [
                 item for item in required_outputs if str(item).casefold() != "hardsub"
             ]
@@ -1599,6 +1573,7 @@ class EZTVTrackerService:
                 for name, detail in quality_folders.items()
             },
             "quality_folders": quality_folders,
+            "output_folders": outputs,
             "configured_presence": configured_presence,
             "any_raw": any_raw,
             "all_raw": all_raw,
@@ -1614,6 +1589,47 @@ class EZTVTrackerService:
             "required_outputs": required_outputs,
             "complete": all_raw and outputs_ok,
         }
+
+    @staticmethod
+    def episode_report_lines(status: dict[str, Any]) -> list[str]:
+        lines = []
+        raw = status["quality_folders"]
+        root_verified = status["remote_checked"] and not status["remote_unavailable"]
+        missing = [name for name, info in raw.items() if info["verified"] and not info["present"]]
+        unknown = [name for name, info in raw.items() if not info["verified"]]
+        if missing:
+            lines.append("📁 پوشه‌های خام بدون فایل این قسمت: " + html.escape("، ".join(missing)))
+        if unknown:
+            lines.append("⚠️ وضعیت نامشخص پوشه‌های خام: " + html.escape("، ".join(unknown)))
+        elif not missing and root_verified:
+            lines.append("✅ تمام فایل‌های خام اضافه شده‌اند" if raw else "⚠️ پوشهٔ خامی پیدا نشد")
+
+        required = {str(name).casefold() for name in status["required_outputs"]}
+        outputs = []
+        for key, label in (("softsub", "سافت‌ساب"), ("hardsub", "هاردساب")):
+            if key not in required:
+                continue
+            folders = status["output_folders"][key]
+            pending = [name for name, info in folders.items() if not info["present"]]
+            if any(not info["verified"] for info in folders.values()):
+                outputs.append(f"⚠️ {label} (بررسی ناقص)")
+            elif pending or not status[key]:
+                detail = " (" + html.escape("، ".join(pending)) + ")" if len(folders) > 1 else ""
+                outputs.append(f"⏳ {label}{detail}")
+            else:
+                outputs.append(f"✅ {label}")
+        if outputs:
+            lines.append("  ·  ".join(outputs))
+
+        if not status["remote_checked"]:
+            lines.append("⚠️ بررسی سرور مقصد کامل نشد")
+        elif status["remote_unavailable"]:
+            unavailable = "، ".join(
+                html.escape(str(item.get("name") or item.get("id") or "سرور"))
+                for item in status["remote_unavailable"]
+            )
+            lines.append(f"⚠️ دسترسی به برخی سرورها برقرار نشد: {unavailable}")
+        return lines
 
     async def build_daily_report(self) -> str:
         shows = self.get_shows()
@@ -1658,42 +1674,15 @@ class EZTVTrackerService:
                 rss_match = state.get("rss_matches", {}).get(release_key, {})
                 published_in_feed = bool(release_history or rss_match)
 
-                if not status["any_raw"] and active_downloads:
-                    headline = "📥 منتشر شده و دانلود در صف/در حال اجرا"
-                elif not status["any_raw"] and published_in_feed:
-                    headline = "⚠️ در RSS دیده شده، اما هنوز فایل در دسترس نیست"
-                elif not status["any_raw"]:
-                    headline = "⏳ فعالیت امروز ثبت شده، اما فایل کیفیتی پیدا نشد"
-                elif status["complete"]:
-                    headline = "✅ همه کیفیت‌های تنظیم‌شده و خروجی‌های لازم موجودند"
-                else:
-                    headline = "🟠 بخشی از فایل‌ها یا پردازش‌ها موجود است"
-
                 lines.append(
                     f"🎬 <b>{html.escape(show['title'])}</b> — "
                     f"<code>{tag}</code>"
                 )
-                lines.append(headline)
-                if status["missing_qualities"]:
-                    missing = "، ".join(html.escape(q) for q in status["missing_qualities"])
-                    lines.append("کیفیت‌های باقی‌مانده: " + missing)
-                outputs = []
-                required = {str(name).casefold() for name in status["required_outputs"]}
-                for key, label in (("softsub", "سافت‌ساب"), ("hardsub", "هاردساب")):
-                    if key in required:
-                        ready = status[f"{key}_local"] or status[f"{key}_remote"]
-                        outputs.append(("✅ " if ready else "⏳ ") + label)
-                if outputs:
-                    lines.append("  ·  ".join(outputs))
-
-                if not status["remote_checked"]:
-                    lines.append("⚠️ بررسی سرور مقصد کامل نشد؛ وضعیت محلی جداگانه نمایش داده شده است.")
-                elif status["remote_unavailable"]:
-                    unavailable = "، ".join(
-                        html.escape(str(item.get("name") or item.get("id") or "سرور"))
-                        for item in status["remote_unavailable"]
-                    )
-                    lines.append(f"⚠️ دسترسی به برخی سرورها برقرار نشد: {unavailable}")
+                if not status["any_raw"] and active_downloads:
+                    lines.append("📥 منتشر شده و دانلود در صف/در حال اجرا")
+                elif not status["any_raw"] and published_in_feed:
+                    lines.append("📡 در RSS دیده شده")
+                lines.extend(self.episode_report_lines(status))
 
                 expected_time = self._expected_release_time(state, show, episode)
                 if not published_in_feed and expected_time:

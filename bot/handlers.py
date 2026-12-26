@@ -8,7 +8,7 @@ from pathlib import Path
 from aiogram import Router, F
 from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.filters import CommandStart, Command
-from aiogram.exceptions import TelegramBadRequest
+from bot.rich_panel import RichPanel, code, location
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import StatesGroup, State
 from aiogram.utils.keyboard import InlineKeyboardBuilder
@@ -102,35 +102,55 @@ async def cb_reload_cfg(call: CallbackQuery):
 
 
 # ==================== بخش مانیتورینگ ۵ دقیقه‌ای سایت‌ها ====================
+async def _show_monitor(call: CallbackQuery, *, counts: dict[str, int] | None = None, notice: str = ""):
+    panel = RichPanel()
+    enabled = bool(cfg.get("monitor", "enabled", True))
+    sites = monitor_service.get_all_sites_config()
+    active = sum(site["enabled"] for site in sites.values())
+    try:
+        seconds = int(cfg.get("monitor", "interval_seconds", 300) or 300)
+    except (TypeError, ValueError):
+        seconds = 300
+    minutes, seconds = divmod(max(60, min(seconds, 86400)), 60)
+    interval = f"{minutes} دقیقه" + (f" و {seconds} ثانیه" if seconds else "")
+    status = "فعال" if enabled else "متوقف"
+    content = [
+        "<h2>پایش سایت‌ها</h2>",
+        f"<p>پایش خودکار <b>{status}</b> · هر {interval}<br>{active} از {len(sites)} سایت فعال</p>",
+    ]
+    if notice:
+        content.append(f"<blockquote>{html.escape(notice[:1400]).replace(chr(10), '<br>')}</blockquote>")
+    if counts is not None:
+        content.append(f"<p>نتیجهٔ بررسی فوری · <mark>{sum(counts.values())} پست جدید</mark></p>")
+    column = "<th>جدید</th>" if counts is not None else ""
+    content.append(f"<table compact striped><tr><th>سایت</th><th>وضعیت</th>{column}</tr>")
+    urls = []
+    for key, site in sites.items():
+        link = panel.button(site["title"], f"mon:latest:{key}")
+        state = "فعال" if site["enabled"] else "خاموش"
+        result = ""
+        if counts is not None:
+            count = counts.get(key, 0) if site["enabled"] else "—"
+            result = f"<td>{count}</td>"
+        content.append(f"<tr><td>{link}</td><td>{state}</td>{result}</tr>")
+        urls.append(f'{html.escape(site["title"])} · {code(site["url"], 400)}')
+    content.append("</table><footer>برای دریافت ۴ پست آخر، نام سایت را بزنید.</footer>")
+    content.append(f"<details><summary>نشانی سایت‌ها</summary><p>{'<br>'.join(urls)}</p></details>")
+    await panel.show(call, "".join(content), monitor_menu_kb(enabled))
+
+
 @router.callback_query(F.data == "menu:monitor")
 async def cb_monitor_menu(call: CallbackQuery):
-    enabled = bool(cfg.get("monitor", "enabled", True))
-    interval = cfg.get("monitor", "interval_seconds", 300)
-    sites_cfg = monitor_service.get_all_sites_config()
-
-    site_lines = []
-    for idx, (s_key, s_info) in enumerate(sites_cfg.items(), start=1):
-        badge = "🟢" if s_info["enabled"] else "🔴"
-        site_lines.append(f"{idx}️⃣ {badge} **{s_info['title']}**: `{s_info['url']}`")
-
-    sites_block = "\n".join(site_lines)
-    await call.message.edit_text(
-        "📡 **پنل مانیتورینگ خودکار ۵ سایت**\n\n"
-        f"🌐 **سایت‌های تحت رصد:**\n{sites_block}\n\n"
-        f"⏱ بازه بررسی خودکار: هر `{interval // 60}` دقیقه یک‌بار\n"
-        f"📊 وضعیت کلی مانیتورینگ: {'🟢 فعال' if enabled else '🔴 غیرفعال'}\n\n"
-        "💡 برای تغییر آدرس سایت‌ها یا خاموش/روشن کردن هر سایت، دکمه **«⚙️ مدیریت لینک...»** را بزنید.",
-        reply_markup=monitor_menu_kb(enabled),
-        parse_mode="Markdown"
-    )
+    await call.answer()
+    await _show_monitor(call)
 
 
 @router.callback_query(F.data == "mon:toggle")
 async def cb_monitor_toggle(call: CallbackQuery):
     current = bool(cfg.get("monitor", "enabled", True))
     cfg.set_value("monitor", "enabled", not current)
-    await call.answer(f"وضعیت مانیتورینگ به {'فعال' if not current else 'غیرفعال'} تغییر یافت.")
-    await cb_monitor_menu(call)
+    await call.answer("پایش متوقف شد." if current else "پایش فعال شد.")
+    await _show_monitor(call)
 
 
 @router.message(Command("monitor_browser"))
@@ -153,52 +173,38 @@ async def cmd_monitor_browser(message: Message):
 
 @router.callback_query(F.data == "mon:open_captcha")
 async def cb_monitor_open_captcha(call: CallbackQuery):
-    await call.message.edit_text(
-        "⏳ در حال باز کردن پنجره مرورگر روی دسکتاپ ویندوز سرور...",
-        parse_mode="Markdown"
-    )
+    await call.answer()
+    await call.message.edit_text("در حال باز کردن مرورگر روی سرور…")
     msg = await monitor_service.open_captcha_tabs_for_admin()
-    enabled = bool(cfg.get("monitor", "enabled", True))
-    await call.message.edit_text(msg, reply_markup=monitor_menu_kb(enabled))
+    await _show_monitor(call, notice=msg)
 
 
 @router.callback_query(F.data == "mon:check_now")
 async def cb_monitor_check_now(call: CallbackQuery):
-    await call.message.edit_text("⏳ در حال بررسی فوری سایت‌های فعال...", parse_mode="Markdown")
+    await call.answer()
+    await call.message.edit_text("در حال بررسی سایت‌های فعال…")
     counts = await monitor_service.check_all_sites_once(call.bot, notify_on_first_seed=True)
-    total_new = sum(counts.values())
-    enabled = bool(cfg.get("monitor", "enabled", True))
-    await call.message.edit_text(
-        f"✅ **بررسی فوری انجام شد!**\n\n"
-        f"🔹 Pahe: `{counts.get('pahe', 0)}`\n"
-        f"🔹 PSA: `{counts.get('psa', 0)}`\n"
-        f"🔹 YTS: `{counts.get('yts', 0)}`\n"
-        f"🔹 Digimoviez: `{counts.get('digimovie', 0)}`\n"
-        f"🔹 AvaMovie: `{counts.get('avamovie', 0)}`\n\n"
-        f"مجموع پست‌های جدید ارسال شده: `{total_new}`",
-        reply_markup=monitor_menu_kb(enabled),
-        parse_mode="Markdown"
-    )
+    await _show_monitor(call, counts=counts)
 
 
 @router.callback_query(F.data.startswith("mon:latest:"))
 async def cb_monitor_latest_site(call: CallbackQuery):
     site_key = call.data.split(":")[2]
-    await call.message.edit_text(f"⏳ در حال دریافت آخرین پست‌های `{site_key.upper()}`...", parse_mode="Markdown")
+    site = monitor_service.get_all_sites_config().get(site_key)
+    if not site:
+        return await call.answer("سایت پیدا نشد.")
+    await call.answer()
+    title = site["title"]
+    await call.message.edit_text(f"در حال دریافت پست‌های {title}…")
     try:
         posts = await monitor_service.fetch_site_posts(site_key, bot=call.bot)
-        for p in posts[:4]:
-            await monitor_service.send_post_notification(call.bot, p)
-
-        enabled = bool(cfg.get("monitor", "enabled", True))
-        await call.message.edit_text(
-            f"✅ آخرین پست‌های سایت `{site_key.upper()}` در چت ارسال شد.",
-            reply_markup=monitor_menu_kb(enabled),
-            parse_mode="Markdown"
-        )
-    except Exception as e:
-        await monitor_service.send_error_notification(call.bot, site_key, str(e), force=True)
-        await call.message.edit_text(f"❌ خطا در ارتباط با سایت:\n`{e}`", reply_markup=monitor_menu_kb(True), parse_mode="Markdown")
+        for post in posts[:4]:
+            await monitor_service.send_post_notification(call.bot, post)
+        notice = f"{len(posts[:4])} پست از {title} ارسال شد." if posts else f"پستی در {title} پیدا نشد."
+    except Exception as exc:
+        await monitor_service.send_error_notification(call.bot, site_key, str(exc), force=True)
+        notice = f"دریافت پست‌های {title} ناموفق بود. {exc}"
+    await _show_monitor(call, notice=notice)
 
 
 # ==================== ساخت پوشه جدید در Workspace ====================
@@ -493,7 +499,10 @@ async def render_directory(
     end_idx = start_idx + BROWSER_PAGE_SIZE
 
     data = await state.get_data()
-    selected_files = {p for p in data.get("fm_selected_files", []) if Path(p).exists()}
+    selected_files = {
+        p for p in data.get("fm_selected_files", [])
+        if Path(p).is_relative_to(root_dir) and Path(p).is_file()
+    }
 
     await state.update_data(
         current_dir=str(current_dir),
@@ -504,38 +513,66 @@ async def render_directory(
     )
     is_root = (current_dir == root_dir)
 
-    item_lines = []
-    for idx, item in enumerate(items[start_idx:end_idx], start=start_idx + 1):
-        name = html.escape(smart_middle_truncate(item.name, 96))
+    panel = RichPanel()
+    names = []
+    for idx, item in enumerate(items[start_idx:end_idx], start=start_idx):
+        title = smart_middle_truncate(item.name, 72)
         if item.is_dir():
-            item_lines.append(f"{idx}. 📁 <code>{name}</code>")
-        else:
-            marker = "✅" if str(item.resolve()) in selected_files else "📄"
-            try:
-                size_mb = item.stat().st_size / (1024 * 1024)
-            except FileNotFoundError:
-                continue
-            item_lines.append(f"{idx}. {marker} <code>{name}</code> · {size_mb:.1f} MB")
-
-    listing = "\n".join(item_lines) or "این پوشه خالی است."
-    msg_text = (
-        f"🗂 <b>مدیریت فایل‌ها</b>\n<code>{html.escape(smart_middle_truncate(str(current_dir), 200))}</code>\n\n"
-        f"{total_items} مورد  ·  {len(selected_files)} انتخاب‌شده  ·  صفحه {page + 1} از {total_pages}\n\n"
-        f"{listing}"
-    )
-    kb = file_browser_kb(items, is_root, selected_files, page=page)
-    if isinstance(call_or_msg, CallbackQuery):
+            names.append(panel.button(f"📁 {title}", f"fitem:{idx}"))
+            continue
         try:
-            await call_or_msg.message.edit_text(msg_text, reply_markup=kb, parse_mode="HTML")
-        except TelegramBadRequest as exc:
-            if "message is not modified" not in str(exc).lower():
-                raise
+            size = item.stat().st_size
+        except FileNotFoundError:
+            continue
+        size_label = f"{size / 1024:.1f} KB" if size < 1024 ** 2 else f"{size / 1024 ** 2:.1f} MB"
+        selected = str(item.resolve()) in selected_files
+        label = f"{'✅' if selected else '⬜'} {title}"
+        names.append(panel.button(label, f"fitem:{idx}") + f" · {code(size_label)}")
+
+    content = ["<h2>مدیریت فایل‌ها</h2>", location(current_dir, root_dir)]
+    if selected_files:
+        selected = sorted(selected_files, key=_natural_sort_key)
+        preview = [code(Path(p).relative_to(root_dir), 90) for p in selected[:8]]
+        if len(selected) > 8:
+            preview.append(f"و {len(selected) - 8} فایل دیگر")
+        content.append(
+            f"<details><summary><mark>{len(selected)} فایل انتخاب‌شده</mark> · مرور انتخاب‌ها</summary>"
+            f"<p>{'<br>'.join(preview)}</p></details>"
+        )
+    if names:
+        content.append(f"<p>{total_items} مورد · صفحه {page + 1} از {total_pages}</p>")
+        content.append("<p>" + "<br>".join(names) + "</p>")
     else:
-        await call_or_msg.answer(msg_text, reply_markup=kb, parse_mode="HTML")
+        content.append("<p>این پوشه خالی است.</p>")
+
+    tools = []
+    if not is_root:
+        tools.extend([
+            panel.button("اجرای اتوماسیون", "fact:run_smart_auto_here"),
+            panel.button("آپلود هوشمند یک قسمت", "fact:smart_ep_upload"),
+        ])
+    tools.extend([
+        panel.button("ارسال زیرنویس یا فایل فشرده", "fact:upload_sub_here"),
+        panel.button("آپلود کل پوشه", "fact:upload_current_dir"),
+    ])
+    if not is_root:
+        tools.extend([
+            panel.button("تغییر نام پوشه", "fact:rename_dir"),
+            panel.button("حذف پوشه", "fact:delete_dir", "danger"),
+        ])
+    content.append(
+        "<details><summary>ابزارهای پوشه · آپلود و مدیریت</summary>"
+        f"<p>{'<br>'.join(tools)}</p></details>"
+    )
+    if names and not selected_files:
+        content.append("<footer>برای باز کردن پوشه یا انتخاب فایل، نام آن را بزنید.</footer>")
+    kb = file_browser_kb(items, is_root, selected_files, page=page)
+    await panel.show(call_or_msg, "".join(content), kb)
 
 
 @router.callback_query(F.data == "menu:file_mgr")
 async def cb_file_mgr(call: CallbackQuery, state: FSMContext):
+    await call.answer()
     await state.set_state(None)
     data = await state.get_data()
     start_dir = Path(data.get("current_dir", cfg.get("paths", "workspace_dir")))
@@ -546,6 +583,7 @@ async def cb_file_mgr(call: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.startswith("fpage:"))
 async def cb_file_mgr_change_page(call: CallbackQuery, state: FSMContext):
+    await call.answer()
     page = int(call.data.split(":")[1])
     data = await state.get_data()
     curr = Path(data.get("current_dir", cfg.get("paths", "workspace_dir"))).resolve()
@@ -554,6 +592,7 @@ async def cb_file_mgr_change_page(call: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "fnav:up")
 async def cb_file_up(call: CallbackQuery, state: FSMContext):
+    await call.answer()
     data = await state.get_data()
     curr = Path(data.get("current_dir", cfg.get("paths", "workspace_dir"))).resolve()
     root_dir = Path(cfg.get("paths", "workspace_dir")).resolve()
@@ -569,6 +608,7 @@ async def cb_file_item(call: CallbackQuery, state: FSMContext):
     if not 0 <= idx < len(dir_items):
         return await call.answer("⚠️ آیتم یافت نشد.")
 
+    await call.answer()
     selected_path = Path(dir_items[idx]).resolve()
 
     if selected_path.is_dir():
@@ -592,6 +632,7 @@ async def cb_file_item(call: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "fact:select_all_files")
 async def cb_select_all_files_in_dir(call: CallbackQuery, state: FSMContext):
+    await call.answer()
     data = await state.get_data()
     dir_items = [Path(p).resolve() for p in data.get("dir_items", [])]
     files_in_dir = [str(p) for p in dir_items if p.is_file()]
@@ -611,6 +652,7 @@ async def cb_select_all_files_in_dir(call: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "fact:clear_selection")
 async def cb_clear_file_selection(call: CallbackQuery, state: FSMContext):
+    await call.answer()
     await state.update_data(fm_selected_files=[])
     data = await state.get_data()
     curr = Path(data.get("current_dir", cfg.get("paths", "workspace_dir")))
@@ -1039,6 +1081,7 @@ async def cb_notif_open_folder_in_filemgr(call: CallbackQuery, state: FSMContext
     if not path_str or not Path(path_str).exists():
         return await call.answer("⚠️ این پوشه دیگر وجود ندارد یا جابجا شده است.", show_alert=True)
 
+    await call.answer()
     target_p = Path(path_str)
     folder_p = target_p if target_p.is_dir() else target_p.parent
     await state.update_data(current_dir=str(folder_p), fm_selected_files=[])

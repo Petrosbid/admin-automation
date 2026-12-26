@@ -277,6 +277,8 @@ async def sample_report(
     if reference and english:
         reference_name = html.escape(reference.name[:120])
         lines = [f"<b>مرجع انگلیسی</b>  ·  <code>{reference_name}</code>"]
+        if reference != review_video and reference.suffix.casefold() not in SubtitleService.SUB_EXTENSIONS:
+            lines[0] += f"\n🎞 <b>مدت ویدیوی مرجع:</b> <code>{await MKVService.playback_duration(reference)}</code>"
     else:
         lines = ["🟡 <b>بررسی دستی لازم است</b>\nدیالوگ انگلیسی در دسترس نیست. زمان‌های فارسی را با ویدیو بررسی کنید."]
     if offset:

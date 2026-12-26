@@ -17,6 +17,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import StatesGroup, State
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+from services.download_archives import download_groups, download_parts, extract_downloads
 from core.config_loader import cfg
 from core.batch_rename import rename_files_to
 from core.file_names import safe_basename
@@ -28,7 +29,7 @@ from core.queue_manager import (
     set_download_batch,
     set_download_work_dir,
 )
-from services.downloader_service import DownloaderService, is_ipt_download
+from services.downloader_service import DownloaderService, is_edge_url, is_ipt_download
 from services.eztv_tracker_service import eztv_tracker_service
 from services.ipt_watch import parse_watch_query
 from services.hairmova import HAIRMOVA_HOSTS, HairmovaError, is_hairmova_link, resolve_hairmova
@@ -40,7 +41,9 @@ from services.monitor_subtitles import SubtitleAccessRequired, is_series_url
 from services.nyaa_release import AUDIO_MISMATCH, audio_matches, episode_and_metadata
 from services.automation_service import AutomationService
 from services.cuteftp_service import CuteFTPService
+from bot.rich_panel import RichPanel, code, location
 from bot.keyboards import (
+    smart_middle_truncate,
     BROWSER_PAGE_SIZE, main_menu_kb,
     download_folder_tree_browser_kb,
     extract_sub_entry_kb, local_extract_browser_kb
@@ -91,9 +94,13 @@ def _extract_batch_links(raw_text: str) -> list[str]:
         clean = line.strip()
         if not clean:
             continue
+        # A pasted Markdown link may repeat the signed URL as its label.
+        clean = re.sub(r"\[[^\]]*\]\((https?://(?i:edge)[^\s)]+)\)", r"\1", clean)
         matches = re.findall(r"(magnet:\?xt=[^\s]+|https?://[^\s]+)", clean)
         if matches:
             for m in matches:
+                if is_edge_url(m):
+                    m = m.replace(r"\&", "&").replace(r"\_", "_")
                 if m not in links:
                     links.append(m)
         elif clean.startswith(("http://", "https://", "magnet:?")):
@@ -525,12 +532,13 @@ async def _smart_download_pipeline_job(
     telegram_file_id: str | None = None,
     defer_series_review: bool = False,
     private_torrent: bool = False,
+    archive_links=None,
 ) -> list[Path]:
     """دانلود ایزوله، اکسترکت و اجرای پس‌پردازش فقط روی خروجی همین تسک."""
     dest_dir = Path(dest_dir).resolve()
     dest_dir.mkdir(parents=True, exist_ok=True)
 
-    # هر لینک پوشه staging مستقل دارد؛ بنابراین تسک‌ها فایل‌های یکدیگر را نمی‌بینند.
+    # هر مجموعه پارت یا لینک مستقل پوشه staging خود را دارد؛ بنابراین تسک‌ها فایل‌های یکدیگر را نمی‌بینند.
     staging_dir = cfg.data_dir / "_incoming_downloads" / uuid.uuid4().hex[:12]
     staging_dir.mkdir(parents=True, exist_ok=True)
     set_download_work_dir(staging_dir)
@@ -540,6 +548,8 @@ async def _smart_download_pipeline_job(
     try:
         if telegram_file_id:
             await bot.download(telegram_file_id, destination=staging_dir / Path(target_link).name)
+        elif archive_links:
+            await download_parts(archive_links, staging_dir, DownloaderService.download, progress_callback)
         else:
             await DownloaderService.download(
                 target_link,
@@ -548,32 +558,8 @@ async def _smart_download_pipeline_job(
                 private_torrent=private_torrent,
             )
 
-        staged_files = [
-            p.resolve()
-            for p in staging_dir.rglob("*")
-            if p.is_file() and not p.name.endswith(".aria2")
-        ]
-        extracted_files: list[Path] = []
-
-        for archive_path in list(staged_files):
-            if archive_path.suffix.lower() not in SubtitleService.ARCHIVE_EXTENSIONS:
-                continue
-            if progress_callback:
-                progress_callback(f"در حال اکسترکت خودکار {archive_path.name}...")
-            try:
-                extracted = await asyncio.to_thread(
-                    SubtitleService.extract_archive,
-                    archive_path,
-                    archive_path.parent,
-                    True,
-                    False,
-                )
-                extracted_files.extend(Path(item).resolve() for item in extracted)
-            except Exception as exc:
-                logging.exception("Archive extraction failed for %s", archive_path.name)
-                raise RuntimeError(f"اکسترکت آرشیو {archive_path.name} ناموفق بود: {exc}") from exc
-
-        staged_candidates = staged_files + extracted_files
+        await asyncio.to_thread(extract_downloads, staging_dir, progress_callback)
+        staged_candidates = staging_dir.rglob("*")
         staged_videos = sorted(
             {
                 p.resolve()
@@ -1890,35 +1876,36 @@ async def _render_download_folder_browser(
     )
 
     is_root = (current_dir == workspace)
-    folder_lines = "\n".join([
-        f"`[{i+1}]` 📁 `{subfolders[i].name}`"
-        for i in range(start_idx, min(end_idx, total_folders))
-    ])
-    list_block = folder_lines if folder_lines else "_(زیرپوشه‌ای در این مسیر وجود ندارد)_"
-    batch_badge = f"📦 **تعداد لینک‌های آماده دانلود:** `{len(targets)}` مورد\n" if targets else ""
-    page_badge = f" (صفحه {page + 1} از {total_pages} - کل: {total_folders})" if total_pages > 1 else ""
-
-    text = (
-        f"📂 **مرورگر انتخاب پوشه مقصد دانلود{page_badge}**\n"
-        f"{batch_badge}"
-        f"📍 **مسیر فعلی باز شده:**\n`{current_dir}`\n\n"
-        f"📋 **زیرپوشه‌های این صفحه:**\n{list_block}\n\n"
-        "• برای دانلود در همین پوشه فعلی، دکمه **«📥 دانلود در همین پوشه فعلی»** را بزنید.\n"
-        "• پس از اتمام دانلود، فایل به صورت خودکار (در صورت زیپ بودن اکسترکت شده)، بر اساس سرور اصلی تغییر نام می‌یابد و در همان پوشه در سرور آپلود می‌شود:"
-    )
+    panel = RichPanel()
     watch = data.get("ipt_watch")
     if watch:
-        text = (
-            f"🔔 رصد خصوصی `{watch['title']} {watch['quality']}`\n"
-            f"📂 مقصد دانلود{page_badge}\n`{current_dir}`\n\n{list_block}\n\n"
-            "برای شروع رصد، «ثبت رصد در این پوشه» را بزنید."
-        )
-    kb = download_folder_tree_browser_kb(subfolders, current_dir, is_root, page=page, watch=bool(watch))
-
-    if isinstance(target_msg_or_call, CallbackQuery):
-        await target_msg_or_call.message.edit_text(text[:4000], reply_markup=kb, parse_mode="Markdown")
+        heading = "مقصد رصد خصوصی"
+        summary = f'{code(watch["title"], 120)} · <b>{html.escape(str(watch["quality"]))}</b>'
     else:
-        await target_msg_or_call.answer(text[:4000], reply_markup=kb, parse_mode="Markdown")
+        heading = "مقصد دانلود"
+        summary = f"<b>{len(targets) or 1} مورد</b> آمادهٔ دانلود"
+        if data.get("release_title"):
+            summary += f'<br>{code(data["release_title"], 120)}'
+
+    folders = [
+        panel.button(f"📁 {smart_middle_truncate(folder.name, 72)}", f"dlnav:open:{idx}")
+        for idx, folder in enumerate(subfolders[start_idx:end_idx], start=start_idx)
+    ]
+    content = [f"<h2>{heading}</h2><p>{summary}</p>", location(current_dir, workspace)]
+    if folders:
+        content.append(f"<p>{total_folders} پوشه · صفحه {page + 1} از {total_pages}</p>")
+        content.append("<p>" + "<br>".join(folders) + "</p>")
+    else:
+        content.append("<p>این مسیر زیرپوشه‌ای ندارد.</p>")
+    if not watch:
+        content.append(
+            "<details><summary>پس از دانلود چه می‌شود؟</summary>"
+            "<p>فایل‌های فشرده استخراج می‌شوند. نام‌گذاری و آپلود بر اساس مسیر متناظر در سرور انجام می‌شود.</p>"
+            "</details>"
+        )
+    content.append("<footer>برای رفتن به زیرپوشه، نام آن را بزنید. دکمهٔ پایین همین مسیر را تأیید می‌کند.</footer>")
+    kb = download_folder_tree_browser_kb(subfolders, current_dir, is_root, page=page, watch=bool(watch))
+    await panel.show(target_msg_or_call, "".join(content), kb)
 
 
 def _download_receipt(task_ids: list[str]) -> str:
@@ -2189,10 +2176,12 @@ async def _enqueue_batch_downloads(
     *, private_torrent: bool = False, release_title: str = "", priority_top: bool = False,
 ) -> list[str]:
     tasks = []
-    total = len(targets)
+    groups = [[t] for t in targets] if private_torrent or telegram_file_id else list(download_groups(targets))
+    total = len(groups)
     grouped = total > 1 and _resolve_series_or_movie_context(dest_dir)[0]
     batch_id = "series-" + uuid.uuid4().hex[:10] if grouped else None
-    for idx, t_link in enumerate(targets, start=1):
+    for idx, links in enumerate(groups, start=1):
+        t_link = links[0]
         label = f"دانلود هوشمند [{idx}/{total}] در {dest_dir.name}" if total > 1 else f"دانلود هوشمند در {dest_dir.name}"
         task = await queue_engine.add_task(
             "download",
@@ -2207,6 +2196,7 @@ async def _enqueue_batch_downloads(
             priority_top=priority_top,
             batch_id=batch_id, defer_series_review=grouped,
             download_name=t_link if telegram_file_id else release_title,
+            archive_links=links if len(links) > 1 else None,
         )
         task.manual_eztv_key = eztv_tracker_service.manual_release_key(download_display_name(task), dest_dir)
         tasks.append(task)
@@ -2220,24 +2210,34 @@ async def _enqueue_batch_downloads(
 # ==================== ۲. دانلود لینک مستقیم / تورنت / مگا / گوگل درایو ====================
 @router.callback_query(F.data == "menu:direct_dl")
 async def cb_direct_dl(call: CallbackQuery, state: FSMContext):
+    await call.answer()
     await state.clear()
     await state.set_state(DownloadStates.waiting_direct_link)
     kb = InlineKeyboardBuilder()
-    kb.row(InlineKeyboardButton(text="🔐 فهرست فیلم و سریال IPTorrents", callback_data="ipt:feed"))
-    kb.row(InlineKeyboardButton(text="🔔 رصد و دانلود خودکار IPTorrents", callback_data="ipt:watch:0"))
-    kb.row(InlineKeyboardButton(text="🔐 ارسال لینک یا فایل تورنت خصوصی", callback_data="ipt:manual"))
-    kb.row(InlineKeyboardButton(text="بازگشت", callback_data="menu:home"))
-    await call.message.edit_text(
-        "📥 **دانلود هوشمند فیلم یا سریال (تکی و گروهی Batch)**\n\n"
-        "🔗 لطفاً **یک یا چند لینک (مستقیم، Magnet، Mega.nz، Google Drive، FileQ)** را ارسال کنید:\n"
-        "• برای تغییر نام روی سرور مقصد، لینک کامل یک فایل از همان سرور را بفرستید.\n"
-        "• برای **دانلود گروهی (Batch)**، هر لینک را در یک خط بفرستید. در پوشهٔ فصل سریال، نام‌گذاری، آپلود و سافت‌ساب را پس از دانلود برای کل دسته انتخاب می‌کنید.\n"
-        "• برای FileQ، اگر سایت تأیید خواست، آن را در مرورگر دستگاهی که ربات روی آن اجرا می‌شود انجام دهید.\n"
-        "• برای دریافت لینک Exeygo، لینک دکمهٔ دانلود PSA با مسیر /goto/ را به‌تنهایی بفرستید.\n"
-        "• آرشیوها خودکار استخراج می‌شوند. نام‌های پیشنهادی بر اساس قسمت‌های قبلی سرور یا الگوی استاندارد ساخته می‌شوند.\n"
-        "• برای سید مداوم، یکی از گزینه‌های تورنت خصوصی را انتخاب کنید.",
-        parse_mode="Markdown", reply_markup=kb.as_markup(),
+    kb.row(InlineKeyboardButton(text="فهرست فیلم و سریال IPTorrents", callback_data="ipt:feed"))
+    kb.row(
+        InlineKeyboardButton(text="رصد خودکار", callback_data="ipt:watch:0"),
+        InlineKeyboardButton(text="تورنت خصوصی", callback_data="ipt:manual"),
     )
+    kb.row(InlineKeyboardButton(text="🔙 منوی اصلی", callback_data="menu:home"))
+    content = (
+        "<h2>دانلود لینک یا تورنت</h2>"
+        "<p>لینک یا فایل <code>.torrent</code> را همین‌جا بفرستید."
+        "<br>برای دانلود گروهی، <mark>هر لینک را در یک خط</mark> از یک پیام بگذارید.</p>"
+        "<details><summary>لینک‌های پشتیبانی‌شده و تأیید مرورگر</summary>"
+        "<p>لینک مستقیم، Magnet، Mega.nz، Google Drive و FileQ پذیرفته می‌شوند. "
+        "اگر FileQ تأیید خواست، مرورگر دستگاهی را که ربات روی آن اجرا می‌شود باز کنید.</p>"
+        "<p>برای دریافت لینک Exeygo، لینک دکمهٔ دانلود PSA با مسیر <code>/goto/</code> را جداگانه بفرستید.</p>"
+        "</details>"
+        "<details><summary>سریال و آرشیو چندپارته</summary>"
+        "<p>برای آرشیو چندپارته، همهٔ لینک‌ها را در یک پیام بفرستید. نام هر پارت باید در لینک مشخص باشد.</p>"
+        "<p>در پوشهٔ فصل، نام‌گذاری، آپلود و سافت‌ساب را پس از دانلود برای کل دسته انتخاب می‌کنید. "
+        "نام‌های پیشنهادی از قسمت‌های قبلی سرور یا الگوی استاندارد گرفته می‌شوند.</p></details>"
+        "<details><summary>تغییر نام روی سرور</summary>"
+        "<p>لینک کامل فایل روی سرور مقصد را بفرستید تا نام تازه را وارد کنید.</p></details>"
+        "<footer>برای سید مداوم، گزینهٔ تورنت خصوصی را انتخاب کنید.</footer>"
+    )
+    await RichPanel().show(call, content, kb.as_markup())
 
 
 @router.callback_query(F.data.regexp(r"^ipt:watch:\d+(?::[a-f0-9]{12})?$"))
@@ -2509,6 +2509,7 @@ async def handle_remote_name(message: Message, state: FSMContext):
 
 @router.callback_query(DownloadStates.browsing_download_folder, F.data.startswith("dlnav:page:"))
 async def cb_dlnav_change_page(call: CallbackQuery, state: FSMContext):
+    await call.answer()
     page = int(call.data.split(":")[2])
     data = await state.get_data()
     curr = Path(data.get("dl_browser_curr_dir", cfg.get("paths", "workspace_dir"))).resolve()
@@ -2520,20 +2521,23 @@ async def cb_dlnav_open_subfolder(call: CallbackQuery, state: FSMContext):
     idx = int(call.data.split(":")[2])
     data = await state.get_data()
     subfolders = data.get("dl_browser_subfolders", [])
-    if idx < len(subfolders):
-        target_dir = Path(subfolders[idx]).resolve()
-        if AutomationService.SEASON_DIR_REGEX.match(target_dir.name):
-            parts_low = [part.casefold() for part in target_dir.parts]
-            category = "Anime" if "anime" in parts_low else "Series"
-            await AutomationService.create_season_structure_from_server(
-                target_dir,
-                category=category,
-            )
-        await _render_download_folder_browser(call, state, target_dir, page=0)
+    if not 0 <= idx < len(subfolders):
+        return await call.answer("فهرست تغییر کرده است. دوباره پوشه را باز کنید.")
+    await call.answer()
+    target_dir = Path(subfolders[idx]).resolve()
+    if AutomationService.SEASON_DIR_REGEX.match(target_dir.name):
+        parts_low = [part.casefold() for part in target_dir.parts]
+        category = "Anime" if "anime" in parts_low else "Series"
+        await AutomationService.create_season_structure_from_server(
+            target_dir,
+            category=category,
+        )
+    await _render_download_folder_browser(call, state, target_dir, page=0)
 
 
 @router.callback_query(DownloadStates.browsing_download_folder, F.data == "dlnav:up")
 async def cb_dlnav_up(call: CallbackQuery, state: FSMContext):
+    await call.answer()
     data = await state.get_data()
     curr = Path(data.get("dl_browser_curr_dir", cfg.get("paths", "workspace_dir"))).resolve()
     workspace = Path(cfg.get("paths", "workspace_dir")).resolve()
@@ -2570,6 +2574,7 @@ async def cb_dlnav_select_here(call: CallbackQuery, state: FSMContext):
     if not targets and data.get("pending_direct_target"):
         targets = [data["pending_direct_target"]]
 
+    await call.answer()
     task_ids = await _enqueue_batch_downloads(
         call.bot, call.message.chat.id, targets, chosen_dir, data.get("telegram_video_id"),
         private_torrent=data.get("private_torrent", False), release_title=data.get("release_title", ""),
@@ -2578,14 +2583,14 @@ async def cb_dlnav_select_here(call: CallbackQuery, state: FSMContext):
 
     ids_str = _download_receipt(task_ids)
     remote_eq = AutomationService.compute_server_remote_dir_for_local_path(chosen_dir)
-    await call.message.edit_text(
-        f"✅ تعداد **`{len(task_ids)}` دانلود هوشمند** در صف قرار گرفت!\n"
-        f"📂 مسیر ذخیره لوکال:\n`{chosen_dir}`\n"
-        f"☁️ مسیر متناظر در سرور اصلی:\n`{remote_eq}`\n"
-        f"🆔 {ids_str}",
-        reply_markup=main_menu_kb(),
-        parse_mode="Markdown"
+    panel = RichPanel()
+    content = (
+        f"<h2>{len(task_ids)} دانلود به صف اضافه شد</h2>"
+        f"<p>ذخیره در<br>{code(chosen_dir, 512)}</p>"
+        f"<p>مقصد سرور<br>{code(remote_eq, 512)}</p>"
+        f"<details><summary>شناسه‌های پیگیری</summary><p>{code(ids_str, 1500)}</p></details>"
     )
+    await panel.show(call, content, main_menu_kb())
 
 
 @router.callback_query(DownloadStates.browsing_download_folder, F.data == "dlnav:mkdir_here")
@@ -2606,6 +2611,7 @@ async def cb_dlnav_mkdir_here(call: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "dlnav:resume")
 async def cb_dlnav_resume(call: CallbackQuery, state: FSMContext):
+    await call.answer()
     data = await state.get_data()
     curr_dir = Path(data.get("dl_browser_curr_dir", cfg.get("paths", "workspace_dir")))
     await _render_download_folder_browser(call, state, curr_dir, page=data.get("dl_browser_page", 0))
@@ -2873,11 +2879,16 @@ async def _download_and_extract_subs_job(
     progress_callback=None,
     *,
     download_video=None,
+    archive_links=None,
 ) -> list[str]:
     set_download_work_dir(temp_dir)
     try:
         download = download_video or DownloaderService.download
-        await download(target_link, temp_dir, progress_callback=progress_callback)
+        if archive_links:
+            await download_parts(archive_links, temp_dir, download, progress_callback)
+        else:
+            await download(target_link, temp_dir, progress_callback=progress_callback)
+        await asyncio.to_thread(extract_downloads, temp_dir, progress_callback)
         videos = DownloaderService.find_video_files(temp_dir)
         if not videos:
             raise FileNotFoundError("هیچ فایل ویدئویی پس از دانلود یافت نشد.")
@@ -3070,7 +3081,7 @@ async def handle_link_for_sub_extract(message: Message, state: FSMContext):
         return await message.answer("⚠️ لطفاً حداقل یک لینک معتبر یا فایل `.torrent` ارسال کنید:")
 
     task_ids = []
-    for t_link in targets:
+    for links in download_groups(targets):
         job_uid = str(uuid.uuid4())[:6]
         temp_dir = cfg.data_dir / f"SubExtract_{job_uid}"
         temp_dir.mkdir(parents=True, exist_ok=True)
@@ -3080,8 +3091,9 @@ async def handle_link_for_sub_extract(message: Message, state: FSMContext):
             _download_and_extract_subs_job,
             message.bot,
             message.chat.id,
-            t_link,
-            temp_dir
+            links[0],
+            temp_dir,
+            archive_links=links if len(links) > 1 else None,
         )
         task_ids.append(task.task_id)
 
@@ -3117,13 +3129,12 @@ async def _show_link_purpose_prompt(
             callback_data=f"lnk:purpose:{token}:extract",
         )
     )
-    await message.answer(
-        "🔗 لینک دریافت شد. می‌خواهید با آن چه کاری انجام شود؟\n\n"
-        "• برای دانلود، نام فیلم/سریال از روی نام فایل یا متن لینک استخراج می‌شود و "
-        "پوشه‌های محتمل Workspace و سرور مقصد پیشنهاد داده می‌شوند.\n"
-        "• برای استخراج، ویدئو دانلود و ترک‌های زیرنویس آن استخراج و در همین چت ارسال می‌شوند.",
-        reply_markup=kb.as_markup(),
+    content = (
+        f"<h2>{len(targets)} لینک دریافت شد</h2>"
+        "<p><b>دانلود</b> · پوشه‌های پیشنهادی را بر اساس نام فیلم یا سریال ببینید و مقصد را انتخاب کنید.</p>"
+        "<p><b>استخراج زیرنویس</b> · ربات ویدئو را دانلود می‌کند و زیرنویس‌های داخل آن را همین‌جا می‌فرستد.</p>"
     )
+    await RichPanel().show(message, content, kb.as_markup())
 
 
 @router.callback_query(F.data.startswith("lnk:purpose:"))
@@ -3147,7 +3158,7 @@ async def cb_link_purpose(call: CallbackQuery, state: FSMContext):
     if purpose == "extract":
         PENDING_LINK_ACTIONS.pop(token, None)
         task_ids = []
-        for target in targets:
+        for links in download_groups(targets):
             job_uid = uuid.uuid4().hex[:6]
             temp_dir = cfg.data_dir / f"SubExtract_{job_uid}"
             temp_dir.mkdir(parents=True, exist_ok=True)
@@ -3157,8 +3168,9 @@ async def cb_link_purpose(call: CallbackQuery, state: FSMContext):
                 _download_and_extract_subs_job,
                 call.bot,
                 call.message.chat.id,
-                target,
+                links[0],
                 temp_dir,
+                archive_links=links if len(links) > 1 else None,
             )
             task_ids.append(task.task_id)
 

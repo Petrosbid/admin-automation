@@ -168,9 +168,7 @@ class DailyActivityService:
         return events
 
     @staticmethod
-    async def _remaining_qualities(
-        root: Path | None, tag: tuple[int, int] | None, show: dict[str, Any] | None
-    ) -> tuple[list[str], bool]:
+    async def _remaining_movie_folders(root: Path | None) -> tuple[list[str], bool]:
         from services.automation_service import AutomationService
         from services.eztv_tracker_service import eztv_tracker_service as tracker
 
@@ -184,44 +182,29 @@ class DailyActivityService:
         local_dirs = {d.name.casefold(): d.name for d in root.iterdir() if d.is_dir()} if root.is_dir() else {}
         folders = {**remote_dirs, **local_dirs}
 
-        # Configured alternatives count as a single quality, even if both folders exist.
-        groups = {}
-        configured = set()
-        for quality in (show["qualities"] if show else ()):
-            names = [name.casefold() for name in tracker._quality_folder_candidates(show, quality)]
-            groups[quality] = names
-            configured.update(names)
-        for key, name in folders.items():
-            if key not in configured and (
-                tracker._is_quality_folder_name(name) or key.endswith(("softsub", "hardsub"))
-            ):
-                groups[name] = [key]
-
         def has_video(files):
-            if tag:
-                return bool(tracker._listed_episode_files(files, *tag))
             return any(Path(name).suffix.lower() in AutomationService.VIDEO_EXTS for name in files)
 
         missing = []
-        for label, keys in groups.items():
+        inspected = False
+        for key, name in folders.items():
+            if not (tracker._is_quality_folder_name(name) or key.endswith(("softsub", "hardsub"))):
+                continue
+            inspected = True
+            if key in local_dirs and has_video(f.name for f in (root / name).iterdir() if f.is_file()):
+                continue
             verified = root_checked
-            for key in keys:
-                if key in local_dirs and has_video(
-                    [f.name for f in (root / local_dirs[key]).iterdir() if f.is_file()]
-                ):
-                    break
-                if key in remote_dirs:
-                    info = await tracker._inspect_remote_directory(f"{remote.rstrip('/')}/{remote_dirs[key]}")
-                    if has_video(info.get("files") or []):
-                        break
-                    if not info.get("checked") or info.get("unavailable_servers"):
-                        verified = False
+            if key in remote_dirs:
+                info = await tracker._inspect_remote_directory(f"{remote.rstrip('/')}/{remote_dirs[key]}")
+                if has_video(info.get("files") or []):
+                    continue
+                if not info.get("checked") or info.get("unavailable_servers"):
+                    verified = False
+            if verified:
+                missing.append(name)
             else:
-                if verified:
-                    missing.append(label)
-                else:
-                    checked = False
-        return sorted(missing, key=str.casefold), checked and bool(groups)
+                checked = False
+        return sorted(missing, key=str.casefold), checked and inspected
 
     @classmethod
     async def build_report(cls, report_date: date | str | None = None) -> str:
@@ -241,11 +224,13 @@ class DailyActivityService:
             title = str(item.get("media_title") or "Media").strip()
             episode = str(item.get("episode") or "").strip()
             if not episode:
-                match = cls._episode_re.search(str(item.get("file_name") or ""))
-                episode = (
-                    f"S{int(match.group(1)):02d}E{int(match.group(2)):02d}"
-                    if match else "فیلم"
-                )
+                from services.automation_service import AutomationService
+
+                season = AutomationService.SEASON_DIR_REGEX.fullmatch(str(item.get("season") or ""))
+                episode = AutomationService.extract_episode_tag(
+                    str(item.get("file_name") or ""),
+                    fallback_season=int(season[1]) if season else None,
+                ) or "فیلم"
             return title, episode
 
         media: dict[tuple[str, str, str], Path | None] = {}
@@ -282,12 +267,19 @@ class DailyActivityService:
             for (category, title, episode), root in sorted(media.items())[:45]:
                 lines.append(f"• <b>{esc(title)}</b>  ·  <code>{esc(episode)}</code>")
                 match = cls._episode_re.fullmatch(episode)
-                tag = (int(match[1]), int(match[2])) if match else None
-                show = shows.get((category, title.casefold(), tag[0])) if tag else None
                 try:
-                    if root is None and show:
-                        root = tracker._show_folder(show, tag[1])
-                    missing, checked = await cls._remaining_qualities(root, tag, show)
+                    if match:
+                        season, number = int(match[1]), int(match[2])
+                        show = shows.get((category, title.casefold(), season))
+                        if show is None:
+                            if root is None:
+                                lines.append("   ⚠️ مسیر پوشهٔ فصل مشخص نیست")
+                                continue
+                            show = {"season": season, "qualities": []}
+                        status = await tracker._episode_status(show, number, root)
+                        lines.extend("   " + line for line in tracker.episode_report_lines(status))
+                        continue
+                    missing, checked = await cls._remaining_movie_folders(root)
                 except OSError:
                     logging.exception("Could not inspect media folder %s", root)
                     missing, checked = [], False

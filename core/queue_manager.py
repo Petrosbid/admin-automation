@@ -632,12 +632,14 @@ class QueueManager:
 
         out_path: Path | None = None
         download_files: list[Path] = []
-        if task.queue_type == "download":
-            if isinstance(res, Path) and res.is_file():
-                download_files = [res]
+        if task.queue_type in ("download", "ftp_download"):
+            if isinstance(res, (Path, str)) and res and Path(res).is_file():
+                download_files = [Path(res)]
             elif isinstance(res, list):
                 download_files = [path for path in res if isinstance(path, Path)]
             out_path = next((path for path in download_files if path.is_file()), None)
+            if out_path is None and isinstance(res, (Path, str)) and res and Path(res).is_dir():
+                out_path = Path(res)
             if out_path is None and local_ref_path is not None and local_ref_path.is_dir():
                 out_path = local_ref_path
         elif isinstance(res, Path):
@@ -674,13 +676,6 @@ class QueueManager:
                     f"📂 <b>محل ذخیره:</b>\n<code>{html.escape(str(out_path.parent))}</code>\n"
                     f"📦 <b>حجم نهایی:</b> <code>{size_mb:.2f} MB</code>"
                 )
-                if len(download_files) > 1:
-                    other_names = [
-                        html.escape(path.name[:160]) for path in download_files if path != out_path
-                    ]
-                    details += "\n📄 <b>فایل‌های دیگر:</b> " + ", ".join(other_names[:5])
-                    if len(other_names) > 5:
-                        details += f" (+ {len(other_names) - 5})"
             elif out_path.is_dir():
                 target_dir_for_kb = out_path
                 details = f"\n📂 <b>پوشه مقصد:</b>\n<code>{html.escape(str(out_path))}</code>"
@@ -727,6 +722,19 @@ class QueueManager:
             f"📌 عنوان: <code>{safe_title}</code>"
             f"{details}"
         )
+        if task.queue_type in ("download", "ftp_download") and target_file_for_kb:
+            from services.mkv_service import MKVService
+
+            for path in dict.fromkeys([target_file_for_kb, *download_files]):
+                entry = ""
+                if path != target_file_for_kb:
+                    entry = f"\n\n📄 <code>{html.escape(path.name)}</code>"
+                entry += f"\n🎞 <b>مدت ویدیو:</b> <code>{await MKVService.playback_duration(path)}</code>"
+                if len(msg) + len(entry) > 3800:
+                    await self._notify_admins(msg, reply_markup=kb)
+                    msg = f"📥 <b>ادامهٔ دانلود تسک</b> <code>{safe_id}</code>"
+                    kb = None
+                msg += entry
         await self._notify_admins(msg, reply_markup=kb)
 
     async def _worker_loop(self, queue_type: str, worker_idx: int):

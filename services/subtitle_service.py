@@ -8,7 +8,6 @@ import zipfile
 from pathlib import Path
 from typing import Callable
 import chardet
-from core.config_loader import cfg
 
 
 class SubtitleService:
@@ -271,7 +270,7 @@ class SubtitleService:
         return srt_out_path
 
     @staticmethod
-    def _find_archive_tool() -> tuple[str | None, str]:
+    def _find_archive_tool(split_zip=False) -> tuple[str | None, str]:
         winrar_paths = [
             shutil.which("unrar"),
             shutil.which("winrar"),
@@ -282,10 +281,14 @@ class SubtitleService:
         ]
         for p in winrar_paths:
             if p and Path(p).exists():
-                return str(Path(p)), "unrar"
+                if not split_zip:
+                    return str(Path(p)), "unrar"
+                if Path(p).name.lower() in ("winrar.exe", "winrar"):
+                    return str(Path(p)), "winrar"
 
         seven_zip_paths = [
             shutil.which("7z"),
+            shutil.which("7zz"),
             r"C:\Program Files\7-Zip\7z.exe",
             r"C:\Program Files (x86)\7-Zip\7z.exe",
             r"C:\Tools\7zip\7z.exe",
@@ -306,7 +309,8 @@ class SubtitleService:
         archive_path: Path,
         extract_to: Path,
         remove_archive: bool = False,
-        flatten_subtitles: bool = True
+        flatten_subtitles: bool = True,
+        *, multipart: bool = False
     ) -> list[Path]:
         archive_path = Path(archive_path).resolve()
         extract_to = Path(extract_to).resolve()
@@ -320,7 +324,7 @@ class SubtitleService:
         last_err = ""
 
         try:
-            if ext_low == ".zip" and zipfile.is_zipfile(archive_path):
+            if not multipart and ext_low == ".zip" and zipfile.is_zipfile(archive_path):
                 try:
                     with zipfile.ZipFile(archive_path, "r") as zf:
                         for member in zf.infolist():
@@ -351,11 +355,16 @@ class SubtitleService:
                     last_err = str(ez)
 
             if not extracted_ok:
-                tool_bin, tool_type = cls._find_archive_tool()
+                split_zip = multipart and ext_low == ".zip"
+                tool_bin, tool_type = cls._find_archive_tool(split_zip)
+                if multipart and tool_type in ("tar", ""):
+                    raise RuntimeError("برای استخراج آرشیو چندپارته WinRAR یا 7-Zip نصب کنید.")
 
-                if tool_type == "unrar":
+                if tool_type in ("unrar", "winrar"):
                     cmd = [tool_bin, "x", "-y", "-o+", str(archive_path), f"{temp_extract_dir}\\"]
-                    res = subprocess.run(cmd, capture_output=True, text=True)
+                    if multipart:
+                        cmd[2:2] = ["-p-", "-idq"] if tool_type == "unrar" else ["-p-", "-ibck", "-inul"]
+                    res = subprocess.run(cmd, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL)
                     if res.returncode == 0 and any(temp_extract_dir.rglob("*")):
                         extracted_ok = True
                     else:
@@ -363,11 +372,14 @@ class SubtitleService:
 
                 if not extracted_ok and tool_type == "7z":
                     cmd = [tool_bin, "x", "-y", f"-o{temp_extract_dir}", str(archive_path)]
-                    res = subprocess.run(cmd, capture_output=True, text=True)
+                    res = subprocess.run(cmd, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL)
                     if res.returncode == 0 and any(temp_extract_dir.rglob("*")):
                         extracted_ok = True
                     else:
                         last_err = res.stderr or res.stdout
+
+                if multipart and not extracted_ok:
+                    raise RuntimeError(f"استخراج {archive_path.name} ناموفق بود. پارت‌ها و رمز آرشیو را بررسی کنید. {last_err[:150]}")
 
                 if not extracted_ok:
                     tar_bin = shutil.which("tar") or r"C:\Windows\System32\tar.exe"
@@ -472,6 +484,7 @@ class SubtitleService:
     ) -> Path:
         cls.normalize_subtitle_file(input_srt)
 
+        from core.config_loader import cfg
         ffsubsync_bin = cfg.get("paths", "ffsubsync_bin", "ffsubsync")
         ffmpeg_dir = cfg.get("paths", "ffmpeg_dir", "")
 
@@ -511,6 +524,7 @@ class SubtitleService:
         # ابتدا فایل ورودی را استاندارد می‌کنیم تا هیچ خط خالی اضافه‌ای بین شماره و تایم‌کد نباشد
         cls.normalize_subtitle_file(input_srt)
         content = cls.read_subtitle_safe(input_srt)
+        from core.config_loader import cfg
         hex_color = cfg.get("subtitle_style", "hex_color", "#fbff00")
 
         blocks = re.split(r"\n\s*\n", content.strip())

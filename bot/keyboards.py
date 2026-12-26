@@ -1,6 +1,5 @@
 import math
 from pathlib import Path
-from typing import Any
 from aiogram.types import (
     InlineKeyboardMarkup,
     InlineKeyboardButton
@@ -371,46 +370,18 @@ def download_folder_tree_browser_kb(
     *, watch: bool = False,
 ) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-    action = "🔔 ثبت رصد در این پوشه" if watch else "📥 دانلود در همین پوشه فعلی"
-
-    builder.row(
-        InlineKeyboardButton(
-            text=f"{action} ({smart_middle_truncate(current_dir.name, 24)})",
-            callback_data="dlnav:select_here"
-        )
-    )
-
-    total_folders = len(subfolders)
-    total_pages = max(1, math.ceil(total_folders / BROWSER_PAGE_SIZE))
-    page = max(0, min(page, total_pages - 1))
-    start_idx = page * BROWSER_PAGE_SIZE
-    end_idx = start_idx + BROWSER_PAGE_SIZE
-
-    for idx in range(start_idx, min(end_idx, total_folders)):
-        folder = subfolders[idx]
-        builder.row(
-            InlineKeyboardButton(
-                text=f"📁 [{idx+1}] باز کردن: {smart_middle_truncate(folder.name, 34)}",
-                callback_data=f"dlnav:open:{idx}"
-            )
-        )
-
+    action = "🔔 ثبت رصد در این پوشه" if watch else "📥 دانلود در این پوشه"
+    builder.row(InlineKeyboardButton(
+        text=f"{action} · {smart_middle_truncate(current_dir.name, 24)}",
+        callback_data="dlnav:select_here", style="primary",
+    ))
+    total_pages = max(1, math.ceil(len(subfolders) / BROWSER_PAGE_SIZE))
     _append_pagination_row(builder, "dlnav:page", page, total_pages)
 
-    builder.row(
-        InlineKeyboardButton(
-            text="➕ ساخت پوشه جدید در همین مسیر",
-            callback_data="dlnav:mkdir_here"
-        )
-    )
-
+    controls = [InlineKeyboardButton(text="➕ پوشهٔ جدید", callback_data="dlnav:mkdir_here")]
     if not is_root:
-        builder.row(
-            InlineKeyboardButton(
-                text="⬆️ بازگشت به پوشه قبلی (Up)",
-                callback_data="dlnav:up"
-            )
-        )
+        controls.insert(0, InlineKeyboardButton(text="↑ پوشهٔ بالاتر", callback_data="dlnav:up"))
+    builder.row(*controls)
 
     builder.row(
         InlineKeyboardButton(
@@ -499,58 +470,15 @@ def local_extract_browser_kb(
 
 def monitor_menu_kb(is_enabled: bool) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-
-    status_label = (
-        "🟢 مانیتورینگ کلی: فعال (توقف)"
-        if is_enabled
-        else "🔴 مانیتورینگ کلی: غیرفعال (شروع)"
-    )
-
     builder.row(
-        InlineKeyboardButton(
-            text=status_label,
-            callback_data="mon:toggle"
-        )
-    )
-
-    builder.row(
-        InlineKeyboardButton(
-            text="⚙️ مدیریت لینک جدید و فعال/غیرفعال کردن تک‌تک سایت‌ها",
-            callback_data="cfgsec:monitor"
-        )
-    )
-
-    builder.row(
-        InlineKeyboardButton(
-            text="🔓 باز کردن صفحات روی سرور برای حل کپچا",
-            callback_data="mon:open_captcha"
-        )
-    )
-
-    builder.row(
-        InlineKeyboardButton(
-            text="🔄 بررسی فوری سایت‌های فعال",
-            callback_data="mon:check_now"
-        )
-    )
-
-    builder.row(
-        InlineKeyboardButton(text="Pahe", callback_data="mon:latest:pahe"),
-        InlineKeyboardButton(text="PSA", callback_data="mon:latest:psa"),
-        InlineKeyboardButton(text="YTS", callback_data="mon:latest:yts"),
+        InlineKeyboardButton(text="بررسی فوری", callback_data="mon:check_now", style="primary"),
+        InlineKeyboardButton(text="توقف پایش" if is_enabled else "شروع پایش", callback_data="mon:toggle"),
     )
     builder.row(
-        InlineKeyboardButton(text="Digimoviez", callback_data="mon:latest:digimovie"),
-        InlineKeyboardButton(text="AvaMovie", callback_data="mon:latest:avamovie"),
+        InlineKeyboardButton(text="تنظیم سایت‌ها", callback_data="cfgsec:monitor"),
+        InlineKeyboardButton(text="حل کپچا در سرور", callback_data="mon:open_captcha"),
     )
-
-    builder.row(
-        InlineKeyboardButton(
-            text="🔙 منوی اصلی",
-            callback_data="menu:home"
-        )
-    )
-
+    builder.row(InlineKeyboardButton(text="🔙 منوی اصلی", callback_data="menu:home"))
     return builder.as_markup()
 
 
@@ -677,167 +605,48 @@ def cuteftp_destination_kb(active_gui_path: str = "/") -> InlineKeyboardMarkup:
 def file_browser_kb(
     items: list[Path],
     is_root: bool,
-    selected_files: set[str] | None = None,
-    page: int = 0
+    selected_files: set[str],
+    page: int = 0,
 ) -> InlineKeyboardMarkup:
-    selected_files = selected_files or set()
     builder = InlineKeyboardBuilder()
-
-    has_files_in_dir = any(p.is_file() for p in items)
-
-    if not is_root:
-        builder.row(
-            InlineKeyboardButton(
-                text="🚀 اجرای اتوماسیون هوشمند روی همین پوشه",
-                callback_data="fact:run_smart_auto_here"
-            )
-        )
-        builder.row(
-            InlineKeyboardButton(
-                text="☁️ آپلود هوشمند یک قسمت (SxxEyy) در پوشه‌های متناظر سرور",
-                callback_data="fact:smart_ep_upload"
-            )
-        )
-
-    total_items = len(items)
-    total_pages = max(1, math.ceil(total_items / BROWSER_PAGE_SIZE))
-    page = max(0, min(page, total_pages - 1))
-    start_idx = page * BROWSER_PAGE_SIZE
-    end_idx = start_idx + BROWSER_PAGE_SIZE
-
-    for idx in range(start_idx, min(end_idx, total_items)):
-        path = items[idx]
-        if path.is_dir():
-            builder.row(
-                InlineKeyboardButton(
-                    text=f"📁 [{idx+1}] {smart_middle_truncate(path.name, 38)}",
-                    callback_data=f"fitem:{idx}"
-                )
-            )
-        else:
-            is_sel = str(path.resolve()) in selected_files
-            mark = "✅" if is_sel else "⬜"
-            ext_low = path.suffix.lower()
-            if ext_low in [".mkv", ".mp4", ".avi", ".ts", ".mov", ".m4v", ".webm"]:
-                icon = "🎬"
-            elif ext_low in (".zip", ".rar", ".7z"):
-                icon = "📦"
-            else:
-                icon = "📄"
-
-            builder.row(
-                InlineKeyboardButton(
-                    text=f"{mark} {icon} [{idx+1}] {smart_middle_truncate(path.name, 34)}",
-                    callback_data=f"fitem:{idx}"
-                )
-            )
-
+    total_pages = max(1, math.ceil(len(items) / BROWSER_PAGE_SIZE))
     _append_pagination_row(builder, "fpage", page, total_pages)
-
-    if has_files_in_dir:
-        builder.row(
-            InlineKeyboardButton(
-                text="☑️ انتخاب / لغو انتخاب همه فایل‌های این پوشه",
-                callback_data="fact:select_all_files"
-            )
-        )
-
-    sel_count = len(selected_files)
-    if sel_count > 0:
-        archive_selected_count = sum(
-            1 for p in selected_files if Path(p).suffix.lower() in (".zip", ".rar", ".7z")
-        )
-        if archive_selected_count > 0:
-            builder.row(
-                InlineKeyboardButton(
-                    text=f"📦 اکسترکت {archive_selected_count} فایل فشرده (ZIP/RAR) در همین پوشه",
-                    callback_data="fact:extract_zip"
-                )
-            )
-
-        builder.row(
-            InlineKeyboardButton(
-                text=f"✏️ تغییر نام ({sel_count} فایل)",
-                callback_data="fact:batch_rename"
-            ),
-            InlineKeyboardButton(
-                text=f"🗑 حذف ({sel_count} فایل)",
-                callback_data="fact:batch_delete"
-            )
-        )
-        builder.row(
-            InlineKeyboardButton(
-                text=f"🎬 سافت‌ساب / هاردساب / انکود دستی ({sel_count} فایل)",
-                callback_data="fact:batch_sub"
-            )
-        )
-        video_selected_count = sum(
-            1 for p in selected_files
-            if Path(p).suffix.lower() in [".mkv", ".mp4", ".avi", ".ts", ".mov", ".m4v", ".webm"]
-        )
-        if video_selected_count == 1:
-            builder.row(
-                InlineKeyboardButton(
-                    text="📤 استخراج زیرنویس از این فیلم",
-                    callback_data="vact:extract_sub"
-                )
-            )
-        builder.row(
-            InlineKeyboardButton(
-                text=f"☁️ آپلود {sel_count} فایل انتخابی با CuteFTP",
-                callback_data="fact:upload_selected_files"
-            )
-        )
-        builder.row(
-            InlineKeyboardButton(
-                text="✖️ پاک کردن انتخاب‌ها",
-                callback_data="fact:clear_selection"
-            )
-        )
-
+    navigation = []
     if not is_root:
+        navigation.append(InlineKeyboardButton(text="↑ پوشهٔ بالاتر", callback_data="fnav:up"))
+    navigation.append(InlineKeyboardButton(text="➕ پوشهٔ جدید", callback_data="fact:mkdir_here"))
+    builder.row(*navigation)
+
+    files = [p for p in items if p.is_file()]
+    selection = []
+    if files:
+        all_selected = all(str(p.resolve()) in selected_files for p in files)
+        label = "لغو انتخاب این پوشه" if all_selected else "انتخاب همهٔ فایل‌های پوشه"
+        selection.append(InlineKeyboardButton(text=label, callback_data="fact:select_all_files"))
+    if selected_files:
+        selection.append(InlineKeyboardButton(text="لغو همهٔ انتخاب‌ها", callback_data="fact:clear_selection"))
+    if selection:
+        builder.row(*selection)
+
+    if selected_files:
+        archives = sum(Path(p).suffix.lower() in (".zip", ".rar", ".7z") for p in selected_files)
+        videos = sum(Path(p).suffix.lower() in (".mkv", ".mp4", ".avi", ".ts", ".mov", ".m4v", ".webm")
+                     for p in selected_files)
+        builder.row(InlineKeyboardButton(
+            text=f"☁️ آپلود {len(selected_files)} فایل انتخابی", callback_data="fact:upload_selected_files", style="primary"
+        ))
+        if archives:
+            builder.row(InlineKeyboardButton(text=f"باز کردن {archives} فایل فشرده", callback_data="fact:extract_zip"))
+        if videos:
+            builder.row(InlineKeyboardButton(text="انکود و افزودن زیرنویس", callback_data="fact:batch_sub"))
+        if videos == 1 and len(selected_files) == 1:
+            builder.row(InlineKeyboardButton(text="استخراج زیرنویس", callback_data="vact:extract_sub"))
         builder.row(
-            InlineKeyboardButton(
-                text="⬆️ پوشه قبلی (Up)",
-                callback_data="fnav:up"
-            )
-        )
-        builder.row(
-            InlineKeyboardButton(
-                text="✏️ تغییر نام این پوشه",
-                callback_data="fact:rename_dir"
-            ),
-            InlineKeyboardButton(
-                text="🗑 حذف کل این پوشه",
-                callback_data="fact:delete_dir"
-            )
+            InlineKeyboardButton(text="تغییر نام فایل‌ها", callback_data="fact:batch_rename"),
+            InlineKeyboardButton(text="حذف فایل‌ها", callback_data="fact:batch_delete", style="danger"),
         )
 
-    builder.row(
-        InlineKeyboardButton(
-            text="📁 ساخت پوشه جدید",
-            callback_data="fact:mkdir_here"
-        ),
-        InlineKeyboardButton(
-            text="📥 آپلود زیرنویس / ZIP / RAR",
-            callback_data="fact:upload_sub_here"
-        )
-    )
-
-    builder.row(
-        InlineKeyboardButton(
-            text="☁️ آپلود کل این پوشه با CuteFTP (انتخاب مقصد)",
-            callback_data="fact:upload_current_dir"
-        )
-    )
-
-    builder.row(
-        InlineKeyboardButton(
-            text="🔙 منوی اصلی",
-            callback_data="menu:home"
-        )
-    )
-
+    builder.row(InlineKeyboardButton(text="🔙 منوی اصلی", callback_data="menu:home"))
     return builder.as_markup()
 
 
@@ -913,102 +722,21 @@ def subtitle_folder_browser_kb(
 
 
 def queue_management_kb(
-    page_tasks: list[Any],
+    page_tasks: list,
     page: int = 0,
     total_pages: int = 1,
     batch_id: str | None = None,
 ) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
-
     prefix = f"qgroup:{batch_id}" if batch_id else "qpage"
-    controls = [InlineKeyboardButton(text="🔄 تازه‌سازی", callback_data=f"{prefix}:{page}")]
+    _append_pagination_row(builder, prefix, page, total_pages)
+    controls = [InlineKeyboardButton(text="🔄 تازه‌سازی", callback_data=f"{prefix}:{page}", style="primary")]
     if batch_id:
         controls.append(InlineKeyboardButton(text="بازگشت به صف", callback_data="menu:queues"))
     elif page_tasks:
         controls.append(InlineKeyboardButton(text="پاک‌سازی تمام‌شده‌ها", callback_data=f"qact:clear_finished:{page}"))
     builder.row(*controls)
-    _append_pagination_row(builder, prefix, page, total_pages)
-
-    for t in page_tasks:
-        if hasattr(t, "members"):
-            action, label = ("qdelgroup", "حذف از تاریخچه") if t.is_finished else ("qstopgroup", "لغو کل دسته")
-            builder.row(
-                InlineKeyboardButton(text=f"📦 جزئیات {t.batch_id}", callback_data=f"qgroup:{t.batch_id}:0"),
-                InlineKeyboardButton(text=label, callback_data=f"{action}:{t.batch_id}:{page}"),
-            )
-            continue
-        status_str = str(getattr(t, "status", ""))
-        is_done = getattr(
-            t,
-            "is_finished",
-            any(k in status_str for k in ("تکمیل", "خطا", "لغو"))
-        )
-        is_pending = "انتظار" in status_str
-        task_id = t.task_id
-        task_title = smart_middle_truncate(getattr(t, "title", "بدون عنوان"), 34)
-
-        if is_done:
-            builder.row(
-                InlineKeyboardButton(
-                    text=f"{status_str} · #{task_id} · {task_title}",
-                    callback_data="qnoop"
-                )
-            )
-            builder.row(
-                InlineKeyboardButton(
-                    text="🗑 حذف از فهرست",
-                    callback_data=f"qdel:{task_id}:{page}"
-                )
-            )
-        elif getattr(t, "awaiting_server_selection", False):
-            builder.row(InlineKeyboardButton(text=f"لغو انتظار انتخاب سرور · #{task_id}", callback_data=f"qcancel:{task_id}:{page}"))
-        elif is_pending:
-            builder.row(
-                InlineKeyboardButton(
-                    text=f"⏳ #{task_id} · {task_title}",
-                    callback_data="qnoop"
-                )
-            )
-            builder.row(
-                InlineKeyboardButton(
-                    text="⏫ انتقال به ابتدا",
-                    callback_data=f"qprio:top:{task_id}:{page}"
-                ),
-                InlineKeyboardButton(
-                    text="✖️ لغو",
-                    callback_data=f"qcancel:{task_id}:{page}"
-                )
-            )
-            builder.row(
-                InlineKeyboardButton(
-                    text="⬆️ بالاتر",
-                    callback_data=f"qprio:up:{task_id}:{page}"
-                ),
-                InlineKeyboardButton(
-                    text="⬇️ پایین‌تر",
-                    callback_data=f"qprio:down:{task_id}:{page}"
-                )
-            )
-        else:
-            builder.row(
-                InlineKeyboardButton(
-                    text=f"⚙️ در حال اجرا · #{task_id} · {task_title}",
-                    callback_data="qnoop"
-                )
-            )
-            builder.row(
-                InlineKeyboardButton(
-                    text="🛑 توقف پردازش",
-                    callback_data=f"qcancel:{task_id}:{page}"
-                )
-            )
-
-    builder.row(
-        InlineKeyboardButton(
-            text="🔙 منوی اصلی",
-            callback_data="menu:home"
-        )
-    )
+    builder.row(InlineKeyboardButton(text="🔙 منوی اصلی", callback_data="menu:home"))
     return builder.as_markup()
 
 

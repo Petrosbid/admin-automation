@@ -1326,6 +1326,7 @@ async def _review_next(
         header = (
             "⏱ <b>بررسی هماهنگی زیرنویس فارسی</b>\n"
             f"{html.escape(label[:120])}  ·  {html.escape(review_video.name)}\n"
+            f"🎞 <b>مدت ویدیو:</b> <code>{await MKVService.playback_duration(review_video)}</code>\n"
             f"<b>زیرنویس فارسی</b>  ·  <code>{html.escape(fa.name[:120])}</code>"
         )
         await call.message.edit_text(f"{header}\n\nدر حال آماده‌سازی نمونه‌ها…", parse_mode="HTML")

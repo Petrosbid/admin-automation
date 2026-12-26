@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from aiogram import Router, F
 from aiogram.types import CallbackQuery
-from aiogram.exceptions import TelegramBadRequest
+from bot.rich_panel import RichPanel, code
 from core.queue_manager import queue_engine, QueueTask, download_display_name
 from bot.keyboards import queue_management_kb, smart_middle_truncate
 
@@ -155,67 +155,67 @@ def _parse_metrics_by_type(queue_type: str, raw_prog: str) -> dict[str, str]:
     return res
 
 
-def _format_task_card_html(t: QueueTask, pending_pos: tuple[int, int] = (0, 0)) -> str:
-    """
-    طراحی کارت گرافیکی و حرفه‌ای برای هر پراسس متناسب با نوع عملیات (HTML)
-    """
-    q_header = QUEUE_HEADERS.get(t.queue_type, t.queue_type.upper())
-    p_info = _extract_task_paths_info(t)
+def _task_card(panel: RichPanel, t: QueueTask, page: int) -> str:
+    info = _extract_task_paths_info(t)
     metrics = _parse_metrics_by_type(t.queue_type, t.progress)
+    title = QUEUE_HEADERS.get(t.queue_type, t.queue_type.upper())
+    status = html.escape(t.status)
+    pos, total = queue_engine.get_pending_position(t.task_id)
+    if pos:
+        status += f" · نوبت {pos} از {total}"
 
-    filename = p_info["file_name"]
-    safe_file = html.escape(smart_middle_truncate(filename, 120) if t.queue_type in ("download", "ftp_download") else filename[:60])
-    safe_dest = html.escape(p_info["dest_dir"][:55])
-    safe_status = html.escape(str(t.status))
-    elapsed = getattr(t, "elapsed_str", "00:00")
+    name = info["file_name"]
+    lines = [f"<p><b>{html.escape(title)}</b> · {status}<br>{code(name, 70)}</p>"]
+    if not t.is_finished and "اجرا" in t.status:
+        if metrics["has_pct"]:
+            stats = [code(_make_modern_progress_bar(metrics["pct_float"], 9))]
+            if metrics["speed"]:
+                stats.append(code(metrics["speed"]))
+            if metrics["eta"]:
+                stats.append(f'مانده {code(metrics["eta"])}')
+            lines.append("<p>" + " · ".join(stats) + "</p>")
+        elif metrics["extra_note"]:
+            lines.append(f'<p>{html.escape(metrics["extra_note"])}</p>')
 
-    pos_badge = ""
-    if "انتظار" in str(t.status) and pending_pos[0] > 0:
-        pos_badge = f" (نوبت {pending_pos[0]} از {pending_pos[1]})"
-
-    lines = [
-        f"┏ 🆔 <code>#{html.escape(t.task_id)}</code> ▏ <b>{q_header}</b>",
-        f"┃ 📄 <b>فایل:</b> <code>{safe_file}</code>",
-    ]
-
-    if safe_dest:
-        dest_label = "☁️ مقصد سرور" if t.queue_type == "upload" else ("📂 محل دانلود" if t.queue_type in ("download", "ftp_download") else "📂 مسیر خروجی")
-        lines.append(f"┃ {dest_label}: <code>{safe_dest}</code>")
-
-    lines.append(f"┃ 📊 <b>وضعیت:</b> <code>{safe_status}{pos_badge}</code>  ▏  ⏱ <code>{elapsed}</code>")
-
-    # نمایش جزئیات تخصصی بر اساس نوع صف
-    if metrics["has_pct"]:
-        bar_str = _make_modern_progress_bar(metrics["pct_float"])
-        lines.append(f"┃ 📈 <b>پیشرفت:</b> <code>{bar_str}</code>")
-
-        detail_parts = []
-        if metrics["transferred"]:
-            lbl = "📦 دانلود شده" if t.queue_type in ("download", "ftp_download") else "📦 ارسال شده"
-            detail_parts.append(f"{lbl}: <code>{html.escape(metrics['transferred'])}</code>")
-        if metrics["speed"]:
-            lbl = "🎞 سرعت رندر" if t.queue_type == "handbrake" else "⚡ سرعت"
-            detail_parts.append(f"{lbl}: <code>{html.escape(metrics['speed'])}</code>")
-        if metrics["eta"]:
-            detail_parts.append(f"⏳ مانده: <code>{html.escape(metrics['eta'])}</code>")
-
-        if detail_parts:
-            lines.append("┗ " + "  ▏  ".join(detail_parts))
-        else:
-            lines[-1] = "┗" + lines[-1][1:]
-    else:
-        note = html.escape(metrics["extra_note"] or str(t.progress))
-        lines.append(f"┗ ⚙️ <b>عملیات جاری:</b> <code>{note}</code>")
-
-    if t.error:
-        safe_err = html.escape(str(t.error)[:140])
-        lines.append(f"   ⚠️ <b>خطا:</b> <code>{safe_err}</code>")
-
+    details = []
+    if len(name) > 70:
+        details.append(f"نام کامل {code(name)}")
+    if info["source_name"]:
+        details.append(f'ورودی {code(info["source_name"])}')
+    if info["dest_dir"]:
+        details.append(f'مقصد {code(info["dest_dir"])}')
+    if metrics["transferred"]:
+        details.append(f'حجم انتقال {code(metrics["transferred"])}')
     if t.queue_type != "download" and isinstance(t.result, list) and t.result:
-        first_link = html.escape(smart_middle_truncate(str(t.result[0]), 100))
-        lines.append(f"   🔗 <b>لینک ({len(t.result)}):</b> <code>{first_link}</code>")
+        details.append(f"اولین خروجی از {len(t.result)} مورد<br>{code(t.result[0], 512)}")
+    if t.error:
+        details.append(f"خطا {code(t.error, 400)}")
 
-    return "\n".join(lines)
+    context = f"#{t.task_id} · "
+
+    def action(label, data, style="link"):
+        return panel.button(label, f"{data}:{t.task_id}:{page}", style, context=context)
+
+    if t.is_finished:
+        details.append(action("حذف از تاریخچه", "qdel"))
+    else:
+        if pos and total > 1:
+            moves = []
+            if pos > 1:
+                moves.append(action("اول صف", "qprio:top", "primary"))
+                moves.append(action("بالاتر", "qprio:up"))
+            if pos < total:
+                moves.append(action("پایین‌تر", "qprio:down"))
+            lines.append("<tg-button-row>" + "".join(moves) + "</tg-button-row>")
+        label = "توقف پردازش" if "اجرا" in t.status else "لغو درخواست"
+        details.append(action(label, "qcancel", "danger"))
+
+    summary = f"جزئیات · {code('#' + t.task_id)}"
+    if t.started_ts:
+        summary += f" · {code(t.elapsed_str)}"
+    opened = " open" if t.error else ""
+    lines.append(f"<details{opened}><summary>{summary}</summary><p>{'<br>'.join(details)}</p></details>")
+    return "".join(lines)
 
 
 def _sort_tasks_by_priority(tasks: list[QueueTask]) -> list[QueueTask]:
@@ -263,7 +263,7 @@ class SeriesGroup:
             return "در حال اجرا" if any("اجرا" in t.status for t in self.members) else "در انتظار"
         return "خطا/لغو" if any(t.error or t.is_cancelled for t in self.members) else "تکمیل شد"
 
-    def card(self):
+    def card(self, panel: RichPanel, page: int) -> str:
         tasks = self.members
         dest = next((p for t in tasks if t.queue_type == "download"
                      for p in t.args if isinstance(p, Path)), None)
@@ -274,15 +274,25 @@ class SeriesGroup:
             if subset:
                 done = sum("تکمیل" in t.status for t in subset)
                 counts.append(f"{label} {done}/{len(subset)}")
-        pct = sum(100 if t.is_finished else _parse_metrics_by_type(t.queue_type, t.progress)["pct_float"]
-                  for t in tasks) / len(tasks)
+        finished = sum(t.is_finished for t in tasks)
         errors = sum(bool(t.error or t.is_cancelled) for t in tasks)
-        return "\n".join([
-            f"📦 <b>دستهٔ سریال · {self.status}</b> <code>{self.batch_id}</code>",
-            f"📂 <code>{html.escape(name[:100])}</code>",
-            " · ".join(counts),
-            f"پایان پردازش‌ها <code>{_make_modern_progress_bar(pct)}</code> · خطا/لغو {errors}",
-        ])
+        progress = f"{finished} از {len(tasks)} پایان یافته"
+        if not self.is_finished:
+            percent = sum(100 if t.is_finished else _parse_metrics_by_type(t.queue_type, t.progress)["pct_float"]
+                          for t in tasks) / len(tasks)
+            progress += f" · {code(_make_modern_progress_bar(percent, 8))}"
+        if errors:
+            progress += f" · <mark>{errors} خطا یا لغو</mark>"
+        action, label = ("qdelgroup", "حذف از تاریخچه") if self.is_finished else ("qstopgroup", "لغو کل دسته")
+        context = f"{self.batch_id} · "
+        view = panel.button("مشاهدهٔ پردازش‌ها", f"qgroup:{self.batch_id}:0", "primary", context=context)
+        manage = panel.button(label, f"{action}:{self.batch_id}:{page}", "danger", context=context)
+        return (
+            f"<p><b>📦 دستهٔ سریال</b> · {self.status}<br>{code(name or tasks[0].title, 80)}</p>"
+            f"<p>{progress}<br>{view}</p>"
+            f"<details><summary>جزئیات دسته · {code(self.batch_id)}</summary>"
+            f"<p>{'<br>'.join(counts)}<br>{manage}</p></details>"
+        )
 
 
 def _group_series_queue(tasks):
@@ -311,17 +321,11 @@ def _extract_page_from_call(data: str) -> int:
 async def _render_queue_message(call: CallbackQuery, page: int = 0, notice: str = "", batch_id=None):
     await call.answer(notice or None)
     all_tasks = queue_engine.get_queue_summary()
+    panel = RichPanel()
     if not all_tasks:
-        try:
-            await call.message.edit_text(
-                "📊 <b>صف پردازش</b>\n\nصف خالی است.",
-                reply_markup=queue_management_kb([]),
-                parse_mode="HTML"
-            )
-        except TelegramBadRequest as e:
-            if "message is not modified" not in str(e).lower():
-                raise
-        return
+        download = panel.button("شروع دانلود", "menu:direct_dl", "primary")
+        return await panel.show(call, f"<h2>صف پردازش</h2><p>صف خالی است. {download}</p>",
+                                queue_management_kb([]))
 
     sorted_tasks = _sort_tasks_by_priority(all_tasks)
     members = [t for t in sorted_tasks if t.batch_id == batch_id] if batch_id else []
@@ -341,32 +345,19 @@ async def _render_queue_message(call: CallbackQuery, page: int = 0, notice: str 
     end_idx = start_idx + PAGE_SIZE
     page_tasks = all_tasks[start_idx:end_idx]
 
-    summary_banner = (
-        f"📊 <b>صف پردازش (صفحه {page + 1} از {total_pages})</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"⚙️ در حال اجرا: <code>{running_count}</code>  ▏  ⏳ در انتظار: <code>{pending_count}</code>\n"
-        f"✅ تکمیل‌شده: <code>{done_count}</code>  ▏  ❌ خطا/لغو: <code>{err_count}</code>\n"
-        "━━━━━━━━━━━━━━━━━━━━━━"
+    heading = "پردازش‌های دسته" if batch_id else "صف پردازش"
+    summary = (
+        f"<h2>{heading}</h2>"
+        "<table compact striped><tr><th>اجرا</th><th>انتظار</th><th>تکمیل</th><th>خطا / لغو</th></tr>"
+        f"<tr><td>{running_count}</td><td>{pending_count}</td><td>{done_count}</td><td>{err_count}</td></tr></table>"
     )
-
     cards = [
-        t.card() if isinstance(t, SeriesGroup) else _format_task_card_html(t, queue_engine.get_pending_position(t.task_id))
+        t.card(panel, page) if isinstance(t, SeriesGroup) else _task_card(panel, t, page)
         for t in page_tasks
     ]
-    full_text = summary_banner + "\n\n" + "\n\n".join(cards)
+    content = summary + "<hr/>".join(cards) + f"<footer>صفحه {page + 1} از {total_pages}</footer>"
     kb = queue_management_kb(page_tasks, page=page, total_pages=total_pages, batch_id=batch_id)
-
-    try:
-        await call.message.edit_text(
-            full_text,
-            reply_markup=kb,
-            parse_mode="HTML"
-        )
-    except TelegramBadRequest as e:
-        err_msg = str(e).lower()
-        if "message is not modified" not in err_msg:
-            plain_text = html.unescape(re.sub(r"<[^>]+>", "", full_text))
-            await call.message.edit_text(plain_text[:4000], reply_markup=kb)
+    await panel.show(call, content, kb)
 
 
 @router.callback_query(F.data == "menu:queues")

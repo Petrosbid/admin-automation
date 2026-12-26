@@ -790,6 +790,31 @@ class MKVService:
             return info
 
     @classmethod
+    async def playback_duration(cls, video_path: Path) -> str:
+        """Format container runtime to the nearest millisecond."""
+        from decimal import Decimal, ROUND_HALF_UP
+
+        # mkvmerge reports nanoseconds, ffprobe reports decimal seconds.
+        readers = [(cls._inspect_tracks_with_mkvmerge, Decimal("0.000001")),
+                   (cls._inspect_tracks_with_ffprobe, Decimal("1000"))]
+        if video_path.suffix.casefold() in cls.MP4_EXTENSIONS:
+            readers.reverse()
+        for read, scale in readers:
+            try:
+                info = await asyncio.wait_for(read(video_path), timeout=15)
+                raw = info["container"]["properties"]["duration"]
+                ms = Decimal(str(raw)) * scale
+                if not ms.is_finite() or ms <= 0:
+                    continue
+                seconds, millis = divmod(int(ms.to_integral_value(rounding=ROUND_HALF_UP)), 1000)
+                minutes, seconds = divmod(seconds, 60)
+                hours, minutes = divmod(minutes, 60)
+                return f"{hours:02}:{minutes:02}:{seconds:02}.{millis:03}"
+            except Exception:
+                logging.debug("Duration unavailable via %s for %s", read, video_path, exc_info=True)
+        return "نامشخص"
+
+    @classmethod
     async def read_video_dimensions(cls, video_path: Path) -> tuple[int, int] | None:
         try:
             info = await cls.inspect_tracks(video_path)
